@@ -1,0 +1,30 @@
+# Rule regression file for app.query.classify: one question per line, then the intent it must get. Tab separated.
+# Add a row whenever a question is routed wrongly; test_query.py checks every row.
+question	intent
+When does the weekly sync run?	explain
+When is claim_week called?	explain
+When are the old answers deleted?	explain
+Who calls parseConfig?	explain
+Who uses the answer cache?	explain
+Who imports app.router?	explain
+Who owns the sync lock?	explain
+Who changed the scheduler?	history
+Who wrote detectFaces?	history
+When was the reranker added?	history
+When did someone last change scope.py?	history
+Who last changed the login page and why?	history
+who are the contributors	history
+Who changed detectFaces and when?	history
+Why was the cache removed? it was added last year	history
+Where is detectFaces implemented?	show
+Show me the code for the login handler	show
+which file parses the config	show
+List the functions in scheduler.py	show
+How does the weekly sync decide the week?	explain
+How does detectFaces work?	explain
+How does commit hashing work?	explain
+Where is the main entry point and what does it do?	explain
+Trace the request flow from the API to the database	explain
+What does each folder do?	overview
+What does each chapter of this repository do?	overview
+Give an overview of the repository structure	overview

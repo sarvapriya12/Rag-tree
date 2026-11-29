@@ -1,0 +1,20 @@
+/* The code viewer (CodeView): panel, toolbar, line numbers and cited lines. Light in the light theme, dark in the dark one. */
+.code-view { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--code-bg); color: var(--tok-plain); }
+.code-view.compact .code-scroll { max-height: 300px; }
+.code-toolbar { display: flex; align-items: center; gap: var(--space-2); height: 44px; padding: 0 var(--space-4); border-bottom: 1px solid var(--line); background: var(--code-toolbar); color: var(--tok-plain); font: var(--fs-sm) var(--mono); }
+.code-toolbar strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.code-file-dot { width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%; background: var(--accent); }
+.code-tools { display: flex; align-items: center; gap: var(--space-2); margin-left: auto; flex: 0 0 auto; }
+.code-tools a, .code-tools button { display: inline-flex; align-items: center; min-height: var(--control-sm); padding: 0 var(--space-3); border: 1px solid var(--control-line); border-radius: var(--radius); background: var(--surface); color: var(--ink); font: var(--fs-xs) var(--sans); text-decoration: none; }
+.code-tools a:hover, .code-tools button:hover { background: var(--hover); }
+
+.code-scroll { height: calc(100% - 44px); max-height: 570px; padding: var(--space-3) 0 var(--space-4); overflow: auto; }
+.code-lines { min-width: max-content; }
+.code-line { display: flex; min-height: 22px; border-left: 2px solid transparent; font: 13px/22px var(--mono); white-space: pre; }
+.code-line:hover { background: var(--code-toolbar); }
+.code-line.marked { background: var(--code-mark); border-left-color: var(--mark-line); }
+.code-line-number { position: sticky; left: 0; width: 56px; flex: 0 0 56px; padding-right: var(--space-3); background: var(--code-bg); color: var(--code-gutter); text-align: right; user-select: none; font-variant-numeric: tabular-nums; }
+.code-line.marked .code-line-number { background: var(--code-mark); color: var(--tok-plain); }
+.code-line code { display: block; padding-right: var(--space-5); font: inherit; tab-size: 4; white-space: pre; }
+
+@media (max-width: 900px) { .code-view.compact .code-scroll { max-height: 240px; } }

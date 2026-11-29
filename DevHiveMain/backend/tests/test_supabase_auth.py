@@ -6,6 +6,7 @@ import httpx
 from fastapi import HTTPException
 
 os.environ.setdefault("DEVHIVE_SECRET", "testing-secret-at-least-32-characters-long")
+os.environ.setdefault("DEVHIVE_DATABASE_URL", "sqlite://")  # the import-time app must never open a real database
 
 from app.config import Settings
 from app.supabase_auth import send_invitation, verified_user

@@ -1,0 +1,65 @@
+/* How it works page: reading text, flows (numbered boxes with arrows) and the repository map. Breakpoint: 760px (the map's picture gives way to its table). */
+.how { display: grid; gap: var(--space-7); }
+.how__lede, .how__text, .how__model, .how__list { max-width: var(--measure); font-size: var(--fs-read); line-height: 1.65; }
+.how__lede { margin: 0; color: var(--ink-2); }
+.how__section h2 { margin-bottom: var(--space-2); scroll-margin-top: var(--space-4); }
+.how__section h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--radius-sm); }
+.how__text { margin: 0 0 var(--space-3); }
+.how__model, .how__list { display: grid; gap: var(--space-3); margin: var(--space-3) 0 0; padding-left: var(--space-5); }
+.how__model li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Drawer: contents */
+.how-contents { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.how-contents a { display: block; padding: var(--space-1) 0; }
+
+/* A flow: a numbered list of boxes with a down arrow between them. A decision shows its question and both outcomes. */
+.flow-figure { max-width: 46rem; margin: var(--space-4) 0 0; }
+.flow-figure figcaption { margin-bottom: var(--space-3); color: var(--muted); font-size: var(--fs-sm); }
+.flow { margin: 0; padding: 0; list-style: none; }
+.flow__step { display: grid; justify-items: start; }
+.flow__box { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: var(--space-3); width: 100%; padding: var(--space-3) var(--space-4); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius); }
+.flow__step--decision .flow__box { border-left: 3px solid var(--accent); padding-left: calc(var(--space-4) - 2px); }
+.flow__n { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-ink); font-size: var(--fs-sm); font-weight: 600; font-variant-numeric: tabular-nums; }
+.flow__body { min-width: 0; display: grid; gap: var(--space-1); }
+.flow__body p { margin: 0; }
+.flow__label { font-size: var(--fs-read); line-height: 1.5; }
+.flow__tag { margin-right: var(--space-1); color: var(--accent-ink); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.flow__step--decision .flow__tag { color: var(--muted); }
+.flow__outcome { font-size: var(--fs-body); line-height: 1.5; }
+.flow__detail { color: var(--ink-2); font-size: var(--fs-body); line-height: 1.55; }
+.flow__code { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); margin-top: var(--space-1); color: var(--muted); font-size: var(--fs-xs); line-height: 1.6; }
+.flow__code code { overflow-wrap: anywhere; font-size: var(--fs-xs); color: var(--ink-2); }
+.flow__arrow { width: 24px; height: 24px; margin: var(--space-1) 0 var(--space-1) 17px; color: var(--muted); }
+
+/* The repository map: a picture where it fits, and always a table. */
+.map { display: grid; gap: var(--space-5); margin-top: var(--space-4); }
+.map__scroll { max-width: 962px; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--paper); }
+.map__svg { display: block; width: 960px; max-width: none; height: auto; }  /* drawn at its own size, so the 12px notes stay 12px; the box scrolls when the window is narrower */
+.map__panel { fill: var(--sunken); }
+.map__box { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; }
+.map__heading { fill: var(--ink); font-family: var(--sans); font-size: 14px; font-weight: 600; }
+.map__title { fill: var(--ink); font-family: var(--sans); font-size: 13px; font-weight: 600; }
+.map__label { fill: var(--ink); font-family: var(--sans); font-size: 13px; }
+.map__name { fill: var(--ink); font-family: var(--mono); font-size: 13px; }
+.map__note { fill: var(--muted); font-family: var(--sans); font-size: 12px; }
+.map__links path { stroke: var(--muted); stroke-width: 1.5; }
+.map__tip { fill: var(--muted); }
+
+.map-table { width: 100%; border-collapse: collapse; font-size: var(--fs-body); line-height: 1.5; }
+.map-table caption { margin-bottom: var(--space-2); color: var(--muted); font-size: var(--fs-sm); text-align: left; }
+.map-table th, .map-table td { padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.map-table thead th { color: var(--muted); font-size: var(--fs-sm); font-weight: 600; border-bottom-color: var(--line-strong); }
+.map-table__group { padding-top: var(--space-4); background: var(--sunken); color: var(--ink-2); font-size: var(--fs-sm); font-weight: 600; }
+.map-table__part code { display: block; color: var(--ink); font-size: var(--fs-sm); font-weight: 500; }
+.map-table__where code { color: var(--ink-2); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.map-table__path { display: none; }
+
+@media (max-width: 760px) {
+  .how { gap: var(--space-6); }
+  .flow__box { padding: var(--space-3); gap: var(--space-2); }
+  .flow__step--decision .flow__box { padding-left: calc(var(--space-3) - 2px); }
+  .map__scroll { display: none; }
+  .map-table__where { display: none; }
+  .map-table th, .map-table td { padding: var(--space-2); }
+  .map-table__path { display: block; margin-top: var(--space-1); color: var(--muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+}

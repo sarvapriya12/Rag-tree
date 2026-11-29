@@ -1,5 +1,4 @@
 import os
-import importlib.util
 import tempfile
 import unittest
 import httpx
@@ -8,14 +7,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("DEVHIVE_SECRET", "testing-secret-at-least-32-characters-long")
+os.environ.setdefault("DEVHIVE_DATABASE_URL", "sqlite://")  # the import-time app must never open a real database
 
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 from sqlalchemy import delete
 from app.config import Settings
 from app.main import app as import_app, create_app
-from app.models import BranchGraphState, BranchSnapshot, UserLLMCredential, WeeklySyncRun
+from app.models import BranchGraphState, BranchSnapshot, LLMCredential, User, WeeklySyncRun
+from app.permissions import repository_for
+from app.rag import search as rag_search
 from app.scheduler import run_due_sync
+from helpers import give_github_token
 
 
 SHA = "a" * 40
@@ -44,9 +47,6 @@ class FakeGitHub:
         return {"owner": {"login": owner}, "name": name, "full_name": f"{owner}/{name}",
                 "html_url": f"https://github.com/{owner}/{name}", "default_branch": "main", "private": True,
                 "permissions": {"push": True}}
-
-    def create_repository(self, name, description, private):
-        return self.repository("team", name)
 
     def branches(self, owner, name):
         return [{"name": branch, "commit": {"sha": SHA}} for branch in
@@ -78,9 +78,6 @@ class FakeGitHub:
     def tree(self, owner, name, sha):
         return {"truncated": False, "tree": [{"path": "access.py", "type": "blob", "size": 42}]}
 
-    def create_branch(self, owner, name, source, target):
-        return {"ref": f"refs/heads/{target}"}
-
     def pull_requests(self, owner, name):
         return [self.pull_request(owner, name, 7)]
 
@@ -88,12 +85,6 @@ class FakeGitHub:
         return {"number": number, "title": "Feature work", "head": {"ref": "feature/work",
                 "repo": {"full_name": f"{owner}/{name}"}}, "base": {"ref": "main"},
                 "user": {"login": "member"}, "html_url": f"https://github.com/{owner}/{name}/pull/{number}"}
-
-    def create_pull_request(self, owner, name, head, base, title, body):
-        return self.pull_request(owner, name, 7)
-
-    def merge_pull_request(self, owner, name, number):
-        return {"merged": True, "sha": SHA}
 
     def compare(self, owner, name, base, head):
         return {"status": "ahead" if head == "feature/work/child" else "diverged"}
@@ -123,13 +114,13 @@ class DevHiveFlowTest(unittest.TestCase):
         project = self.client.post("/projects", headers=self.owner_headers, json={"name": "Demo"})
         self.assertEqual(project.status_code, 201, project.text)
         self.project_id = project.json()["id"]
-        self.client.put("/auth/github", headers=self.owner_headers, json={"token": "owner-github-token-with-many-characters"})
-        roles = self.client.get(f"/projects/{self.project_id}/roles", headers=self.owner_headers).json()
-        self.contributor_role = next(r["id"] for r in roles if r["name"] == "Contributor")
-        self.maintainer_role = next(r["id"] for r in roles if r["name"] == "Maintainer")
-        membership = self.client.put(f"/projects/{self.project_id}/members", headers=self.owner_headers,
+        give_github_token(self.app, self.owner["id"], "owner-github-token-with-many-characters")
+        roles =self.client.get(f"/projects/{self.project_id}/roles", headers=self.owner_headers).json()
+        self.contributor_role = next(r["id"] for r in roles if r["name"] == "Member")
+        self.maintainer_role = next(r["id"] for r in roles if r["name"] == "Admin")
+        membership = self.client.post(f"/projects/{self.project_id}/people", headers=self.owner_headers,
             json={"email": self.member["email"], "role_id": self.contributor_role})
-        self.assertEqual(membership.status_code, 200, membership.text)
+        self.assertEqual(membership.status_code, 201, membership.text)
 
     def tearDown(self):
         self.client.close()
@@ -149,19 +140,26 @@ class DevHiveFlowTest(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["id"]
 
+    def search(self, repo_id, who, query):
+        """rag.search as the removed GET /search route called it: the same access check, then the same search."""
+        with self.app.state.session_factory() as db:
+            user = db.get(User, who["id"])
+            _, project = repository_for(db, repo_id, user)  # raises 404 for someone who cannot see the repository
+            return rag_search(db, self.app.state.settings, repo_id, project, user, query)
+
     def test_personal_groq_keys_and_chat_are_isolated(self):
         repo_id = self.link("alpha")
         owner_key = "gsk_fake_owner_key_12345678901234567890"
         member_key = "gsk_fake_member_key_12345678901234567890"
         for headers, key in ((self.owner_headers, owner_key), (self.member_headers, member_key)):
-            saved = self.client.put("/auth/llm", headers=headers, json={"api_key": key})
+            saved = self.client.put("/auth/llm/groq", headers=headers, json={"api_key": key})
             self.assertEqual(saved.status_code, 200, saved.text)
             self.assertNotIn(key, saved.text)
-            self.assertNotIn(key, self.client.get("/auth/llm", headers=headers).text)
-        self.assertFalse(self.client.get("/auth/llm", headers=self.outsider_headers).json()["configured"])
+            self.assertNotIn(key, self.client.get("/auth/llm/groq", headers=headers).text)
+        self.assertFalse(self.client.get("/auth/llm/groq", headers=self.outsider_headers).json()["configured"])
         with self.app.state.session_factory() as db:
-            owner_credential = db.get(UserLLMCredential, self.owner["id"])
-            member_credential = db.get(UserLLMCredential, self.member["id"])
+            owner_credential = db.get(LLMCredential, (self.owner["id"], "groq"))
+            member_credential = db.get(LLMCredential, (self.member["id"], "groq"))
             self.assertNotIn(owner_key, owner_credential.key_ciphertext)
             self.assertNotIn(member_key, member_credential.key_ciphertext)
             self.assertNotEqual(owner_credential.key_ciphertext, member_credential.key_ciphertext)
@@ -172,40 +170,41 @@ class DevHiveFlowTest(unittest.TestCase):
             return httpx.Response(200, request=httpx.Request("POST", url),
                 json={"choices": [{"message": {"content": "This file checks access [S1]."}}]})
 
-        with patch("app.llm.httpx.post", side_effect=groq_reply):
+        with patch("app.providers.httpx.post", side_effect=groq_reply):
             for headers in (self.owner_headers, self.member_headers):
-                result = self.client.post(f"/repositories/{repo_id}/file-chat", headers=headers,
+                # A file the last sync did not index is read live: the file question, now asked through /chat.
+                result = self.client.post(f"/repositories/{repo_id}/chat", headers=headers,
                     json={"branch": "main", "path": "access.py", "message": "Explain access"})
                 self.assertEqual(result.status_code, 200, result.text)
                 self.assertEqual(result.json()["llm_status"], "ok")
-                self.assertIn("[S1]", result.json()["summary"])
+                self.assertIn("[S1]", result.json()["answer"])
         self.assertEqual([call["headers"]["Authorization"] for call in sent],
                          [f"Bearer {owner_key}", f"Bearer {member_key}"])
         self.assertNotIn(member_key, str(sent[0]["json"]))
         self.assertNotIn(owner_key, str(sent[1]["json"]))
         self.assertEqual(sent[0]["json"]["model"], "openai/gpt-oss-120b")
         self.assertNotIn("tools", sent[0]["json"])
-        self.assertEqual(self.client.post(f"/repositories/{repo_id}/file-chat",
+        self.assertEqual(self.client.post(f"/repositories/{repo_id}/chat",
             headers=self.outsider_headers, json={"branch": "main", "path": "access.py",
             "message": "Explain access"}).status_code, 404)
-        self.assertEqual(self.client.get("/auth/llm", headers=self.outsider_headers).status_code, 200)
-        self.assertEqual(self.client.delete("/auth/llm", headers=self.member_headers).status_code, 204)
-        self.assertTrue(self.client.get("/auth/llm", headers=self.owner_headers).json()["configured"])
-        self.assertFalse(self.client.get("/auth/llm", headers=self.member_headers).json()["configured"])
+        self.assertEqual(self.client.get("/auth/llm/groq", headers=self.outsider_headers).status_code, 200)
+        self.assertEqual(self.client.delete("/auth/llm/groq", headers=self.member_headers).status_code, 204)
+        self.assertTrue(self.client.get("/auth/llm/groq", headers=self.owner_headers).json()["configured"])
+        self.assertFalse(self.client.get("/auth/llm/groq", headers=self.member_headers).json()["configured"])
 
     def test_invalid_groq_key_and_provider_error_do_not_echo_secrets(self):
         alpha = self.link("alpha")
         invalid = "gsk_bad key 12345678901234567890"
-        rejected = self.client.put("/auth/llm", headers=self.member_headers,
+        rejected = self.client.put("/auth/llm/groq", headers=self.member_headers,
             json={"api_key": invalid})
         self.assertEqual(rejected.status_code, 422)
         self.assertNotIn(invalid, rejected.text)
         key = "gsk_fake_member_key_12345678901234567890"
-        self.client.put("/auth/llm", headers=self.member_headers, json={"api_key": key})
-        with patch("app.llm.httpx.post", return_value=httpx.Response(401,
+        self.client.put("/auth/llm/groq", headers=self.member_headers, json={"api_key": key})
+        with patch("app.providers.httpx.post", return_value=httpx.Response(401,
             request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
             json={"error": {"message": f"bad key {key}"}})):
-            result = self.client.post(f"/repositories/{alpha}/file-chat",
+            result = self.client.post(f"/repositories/{alpha}/chat",
                 headers=self.member_headers, json={"branch": "main", "path": "access.py",
                     "message": "Explain access"})
         self.assertEqual(result.status_code, 200, result.text)
@@ -218,14 +217,14 @@ class DevHiveFlowTest(unittest.TestCase):
             params={"branch": "main"})
         self.assertEqual(synced.status_code, 200, synced.text)
         owner_key = "gsk_fake_owner_key_12345678901234567890"
-        self.client.put("/auth/llm", headers=self.owner_headers, json={"api_key": owner_key})
-        with patch("app.llm.httpx.post", return_value=httpx.Response(200,
+        self.client.put("/auth/llm/groq", headers=self.owner_headers, json={"api_key": owner_key})
+        with patch("app.providers.httpx.post", return_value=httpx.Response(200,
             request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
             json={"choices": [{"message": {"content": "The guard checks membership [S1]."}}]})) as provider:
             owner = self.client.post(f"/repositories/{alpha}/chat", headers=self.owner_headers,
-                json={"branch": "main", "message": "Show code for membership check"})
+                json={"branch": "main", "message": "How does the membership check work?"})
             member = self.client.post(f"/repositories/{alpha}/chat", headers=self.member_headers,
-                json={"branch": "main", "message": "Show code for membership check"})
+                json={"branch": "main", "message": "How does the membership check work?"})
         self.assertEqual(owner.status_code, 200, owner.text)
         self.assertEqual(owner.json()["llm_status"], "ok")
         self.assertEqual(owner.json()["answer"], "The guard checks membership [S1].")
@@ -238,9 +237,9 @@ class DevHiveFlowTest(unittest.TestCase):
     def test_groq_never_receives_secret_paths_or_edits_foreign_notes(self):
         alpha, beta = self.link("alpha"), self.link("beta")
         key = "gsk_fake_member_key_12345678901234567890"
-        self.client.put("/auth/llm", headers=self.member_headers, json={"api_key": key})
-        with patch("app.llm.httpx.post") as provider:
-            result = self.client.post(f"/repositories/{alpha}/file-chat",
+        self.client.put("/auth/llm/groq", headers=self.member_headers, json={"api_key": key})
+        with patch("app.providers.httpx.post") as provider:
+            result = self.client.post(f"/repositories/{alpha}/chat",
                 headers=self.member_headers, json={"branch": "main", "path": ".env",
                     "message": "Explain this file"})
             self.assertEqual(result.status_code, 200, result.text)
@@ -265,11 +264,13 @@ class DevHiveFlowTest(unittest.TestCase):
         visible = self.client.get(f"/projects/{self.project_id}/repositories", headers=self.member_headers).json()
         self.assertEqual({r["id"] for r in visible}, {alpha, beta})
         self.assertEqual(self.client.get(f"/repositories/{beta}", headers=self.member_headers).status_code, 200)
-        self.assertEqual(self.client.get(f"/repositories/{beta}/search", headers=self.member_headers,
-                                         params={"q": "visibility"}).status_code, 200)
+        self.assertIn("citations", self.search(beta, self.member, "visibility"))  # a member may search every linked repository
+        with self.assertRaises(HTTPException) as hidden:
+            self.search(beta, self.outsider, "visibility")
+        self.assertEqual(hidden.exception.status_code, 404)
         self.assertEqual(self.client.get(f"/projects/{self.project_id}", headers=self.outsider_headers).status_code, 404)
         self.assertEqual(self.client.get(f"/repositories/{alpha}", headers=self.outsider_headers).status_code, 404)
-        self.client.delete(f"/projects/{self.project_id}/members/{self.member['id']}", headers=self.owner_headers)
+        self.client.delete(f"/projects/{self.project_id}/people/{self.member['id']}", headers=self.owner_headers)
         self.assertEqual(self.client.get(f"/repositories/{alpha}", headers=self.member_headers).status_code, 404)
 
     def test_public_url_link_works_without_github_and_stays_view_only(self):
@@ -305,13 +306,6 @@ class DevHiveFlowTest(unittest.TestCase):
         self.assertTrue(access["view_repository"])
         self.assertFalse(access["push"])
         self.assertFalse(access["create_branch"])
-        self.assertEqual(self.client.post(f"/repositories/{repo_id}/branches",
-            headers=self.outsider_headers, json={"source": "main", "name": "feature/edit"}).status_code, 403)
-        self.assertEqual(self.client.post(f"/repositories/{repo_id}/pulls",
-            headers=self.outsider_headers, json={"head": "feature/work", "base": "main",
-                "title": "Should fail", "body": ""}).status_code, 403)
-        self.assertEqual(self.client.put(f"/repositories/{repo_id}/pulls/7/merge",
-            headers=self.outsider_headers).status_code, 403)
         self.assertEqual(self.client.get(f"/repositories/{repo_id}", headers=self.owner_headers).status_code, 404)
         self.assertEqual(self.client.post(path, headers=self.outsider_headers,
             json={"url": "https://github.com/other/public"}).status_code, 409)
@@ -332,12 +326,9 @@ class DevHiveFlowTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/repositories/{repo_id}/file",
             headers=self.outsider_headers, params={"branch": "main", "path": "access.py"}).status_code, 404)
 
-    def test_activity_history_and_chat_survive_branch_write_denial(self):
+    def test_commit_detail_and_chat_survive_branch_write_denial(self):
         alpha = self.link("alpha")
         # Only the owner has connected GitHub; members read through that connection.
-        initial = self.client.get(f"/repositories/{alpha}/activity", headers=self.member_headers)
-        self.assertEqual(initial.status_code, 200, initial.text)
-        self.assertEqual(len(initial.json()), 2)
         self.client.post(f"/repositories/{alpha}/sync", headers=self.owner_headers,
                          params={"branch": "feature/work/child"})
         parent = self.client.put(f"/projects/{self.project_id}/branch-overrides", headers=self.owner_headers,
@@ -346,8 +337,6 @@ class DevHiveFlowTest(unittest.TestCase):
         self.assertEqual(parent.status_code, 200, parent.text)
         visible_branches = self.client.get(f"/repositories/{alpha}/branches", headers=self.member_headers).json()
         self.assertEqual(len(visible_branches), 3)
-        self.assertEqual([row["branch"] for row in self.client.get(
-            f"/repositories/{alpha}/activity", headers=self.member_headers).json()], ["main", "feature/work/child"])
         readable = self.client.post(f"/repositories/{alpha}/chat", headers=self.member_headers,
             json={"message": "Added feature", "branch": "feature/work/child"})
         self.assertEqual(readable.status_code, 200)
@@ -360,12 +349,6 @@ class DevHiveFlowTest(unittest.TestCase):
         self.assertEqual(child.status_code, 200, child.text)
         self.assertTrue(self.client.get(f"/repositories/{alpha}/access", headers=self.member_headers,
             params={"branch": "feature/work/child"}).json()["push"])
-        visible = self.client.get(f"/repositories/{alpha}/activity", headers=self.member_headers,
-                                  params={"actor": "bob", "kind": "branch_created"})
-        self.assertEqual([row["branch"] for row in visible.json()], ["feature/work/child"])
-        history = self.client.get(f"/repositories/{alpha}/history", headers=self.member_headers,
-                                  params={"branch": "feature/work/child"})
-        self.assertEqual(history.json()[0]["committer"], "alice")
         detail = self.client.get(f"/repositories/{alpha}/history/{SHA}", headers=self.member_headers,
                                  params={"branch": "feature/work/child"})
         self.assertEqual(detail.json()["files"][0]["name"], "access.py")
@@ -375,23 +358,18 @@ class DevHiveFlowTest(unittest.TestCase):
             json={"message": "Added feature", "branch": "feature/work/child"})
         self.assertEqual(chat.status_code, 200, chat.text)
         self.assertTrue(chat.json()["citations"])
-        people = self.client.get(f"/repositories/{alpha}/contributors", headers=self.member_headers,
-            params={"branch": "feature/work/child"})
-        self.assertEqual(people.json()["contributors"][0]["person"], "bob")
-        self.assertEqual(people.json()["contributors"][0]["recent"][0]["files"], ["access.py"])
 
     def test_only_owner_changes_roles_and_member_permissions(self):
         denied = self.client.put(f"/projects/{self.project_id}/roles/{self.contributor_role}",
             headers=self.member_headers, json={"name": "Contributor", "permissions": ["create_repository"]})
         self.assertEqual(denied.status_code, 403)
-        denied = self.client.put(f"/projects/{self.project_id}/members", headers=self.member_headers,
+        denied = self.client.post(f"/projects/{self.project_id}/people", headers=self.member_headers,
             json={"email": self.outsider["email"], "role_id": self.contributor_role})
         self.assertEqual(denied.status_code, 403)
         denied = self.client.post(f"/projects/{self.project_id}/repositories", headers=self.member_headers,
             json={"github_owner": "team", "github_name": "gamma"})
         self.assertEqual(denied.status_code, 403)
-        self.client.put("/auth/github", headers=self.member_headers,
-                        json={"token": "member-github-token-with-many-characters"})
+        give_github_token(self.app, self.member["id"], "member-github-token-with-many-characters")
         allowed_role = self.client.put(f"/projects/{self.project_id}/roles/{self.contributor_role}",
             headers=self.owner_headers, json={"name": "Contributor", "permissions": [
                 "view_project", "view_repository", "view_memory", "create_repository", "push", "write_tcc"]})
@@ -400,16 +378,8 @@ class DevHiveFlowTest(unittest.TestCase):
             json={"github_owner": "team", "github_name": "gamma"})
         self.assertEqual(linked.status_code, 201, linked.text)
 
-    def test_branch_creation_and_pull_requests_without_file_editing(self):
+    def test_a_file_cannot_be_edited_through_devhive(self):
         alpha = self.link("alpha")
-        no_token = self.client.post(f"/repositories/{alpha}/branches", headers=self.member_headers,
-            json={"source": "main", "name": "feature/new"})
-        self.assertEqual(no_token.status_code, 409)
-        self.client.put("/auth/github", headers=self.member_headers,
-                        json={"token": "member-github-token-with-many-characters"})
-        created = self.client.post(f"/repositories/{alpha}/branches", headers=self.member_headers,
-            json={"source": "main", "name": "feature/new"})
-        self.assertEqual(created.status_code, 201, created.text)
         payload = {"branch": "feature/work", "path": "access.py", "content": "new content",
                    "message": "Update access checks", "sha": SHA}
         committed = self.client.put(f"/repositories/{alpha}/file", headers=self.member_headers, json=payload)
@@ -417,15 +387,8 @@ class DevHiveFlowTest(unittest.TestCase):
         payload["branch"] = "main"
         self.assertEqual(self.client.put(f"/repositories/{alpha}/file",
                          headers=self.member_headers, json=payload).status_code, 405)
-        pulls = self.client.get(f"/repositories/{alpha}/pulls", headers=self.member_headers)
-        self.assertEqual(pulls.json()[0]["can_merge"], False)
-        proposed = self.client.post(f"/repositories/{alpha}/pulls", headers=self.member_headers,
-            json={"head": "feature/work", "base": "main", "title": "Feature work"})
-        self.assertEqual(proposed.status_code, 201, proposed.text)
-        self.assertEqual(self.client.put(f"/repositories/{alpha}/pulls/7/merge",
-                         headers=self.member_headers).status_code, 403)
-        self.assertEqual(self.client.put(f"/repositories/{alpha}/pulls/7/merge",
-                         headers=self.owner_headers).status_code, 200)
+        pulls = self.client.get(f"/repositories/{alpha}/pulls", headers=self.member_headers)  # the list stays, read only
+        self.assertEqual([row["number"] for row in pulls.json()], [7])
 
     def test_file_review_is_scoped_and_notes_are_editable_by_author(self):
         alpha = self.link("alpha")
@@ -447,13 +410,14 @@ class DevHiveFlowTest(unittest.TestCase):
         changed = self.client.put(f"{route}/notes/{note_id}", headers=self.member_headers,
             json={"body": "Membership checks protect repository reads."})
         self.assertEqual(changed.status_code, 200, changed.text)
-        answer = self.client.post(f"/repositories/{alpha}/file-chat", headers=self.member_headers,
-            json={**params, "message": "What does access.py do?"})
+        asked = {"branch": "main", "scope": ["access.py"]}  # the file question, now asked through /chat
+        answer = self.client.post(f"/repositories/{alpha}/chat", headers=self.member_headers,
+            json={**asked, "message": "What does access.py do?"})
         self.assertEqual(answer.status_code, 200, answer.text)
         self.assertEqual(answer.json()["snippets"][0]["path"], "access.py")
         self.assertEqual(answer.json()["thoughts"][0]["author"], "Member")
-        self.assertEqual(self.client.post(f"/repositories/{alpha}/file-chat", headers=self.outsider_headers,
-            json={**params, "message": "What does this do?"}).status_code, 404)
+        self.assertEqual(self.client.post(f"/repositories/{alpha}/chat", headers=self.outsider_headers,
+            json={**asked, "message": "What does this do?"}).status_code, 404)
 
     def test_file_chat_can_show_connected_code_without_leaving_repository_scope(self):
         alpha = self.link("alpha")
@@ -479,8 +443,8 @@ class DevHiveFlowTest(unittest.TestCase):
             rebuilt = self.client.post(f"/repositories/{alpha}/sync", headers=self.owner_headers,
                                        params={"branch": "main"})
             self.assertFalse(rebuilt.json()["cached"])
-            answer = self.client.post(f"/repositories/{alpha}/file-chat", headers=self.member_headers,
-                json={"branch": "main", "path": "app/api.py", "message": "How does verify work?"})
+            answer = self.client.post(f"/repositories/{alpha}/chat", headers=self.member_headers,
+                json={"branch": "main", "scope": ["app/api.py"], "message": "How does verify work?"})
         self.assertEqual(answer.status_code, 200, answer.text)
         self.assertEqual([row["path"] for row in answer.json()["snippets"]],
                          ["app/api.py", "app/auth.py"])
@@ -514,25 +478,19 @@ class DevHiveFlowTest(unittest.TestCase):
                                 params={"branch": "main"})
         self.assertEqual(sync.status_code, 200, sync.text)
         self.assertEqual(sync.json()["indexed_files"], 1)
-        before = self.client.get(f"/repositories/{alpha}/search", headers=self.member_headers,
-                                 params={"q": "visibility"})
-        self.assertGreater(len(before.json()["citations"]), 0)
-        self.assertTrue(any(c["kind"] == "file" for c in self.client.get(
-            f"/repositories/{alpha}/search", headers=self.member_headers,
-            params={"q": "access.py membership"}).json()["citations"]))
-        tree = self.client.get(f"/repositories/{alpha}/tree", headers=self.member_headers,
-            params={"branch": "main"})
-        self.assertEqual(tree.json()["files"][0]["path"], "access.py")
-        rule = self.client.put(f"/projects/{self.project_id}/branch-overrides", headers=self.owner_headers,
+        before = self.search(alpha, self.member, "visibility")
+        self.assertGreater(len(before["citations"]), 0)
+        self.assertTrue(any(c["kind"] == "file" for c in self.search(alpha, self.member, "access.py membership")["citations"]))
+        rule =self.client.put(f"/projects/{self.project_id}/branch-overrides", headers=self.owner_headers,
             json={"role_id": self.contributor_role, "pattern": "main", "allow": [],
                   "deny": ["push", "merge"]})
         self.assertEqual(rule.status_code, 200, rule.text)
-        after = self.client.get(f"/repositories/{alpha}/search", headers=self.member_headers,
-                                params={"q": "visibility"})
-        self.assertTrue(after.json()["citations"])
+        after = self.search(alpha, self.member, "visibility")
+        self.assertTrue(after["citations"])
+        # A note needs only write_tcc (WP-B06): denying push and merge on main no longer blocks it.
         self.assertEqual(self.client.post(f"/repositories/{alpha}/tcc", headers=self.member_headers,
             json={"branch": "main", "sha": SHA, "thought": "why", "change_summary": "change",
-                  "comment": "comment"}).status_code, 403)
+                  "comment": "comment"}).status_code, 201)
 
     def test_chat_routes_code_questions_to_live_read_only_snippets(self):
         alpha = self.link("alpha")
@@ -570,9 +528,9 @@ class DevHiveFlowTest(unittest.TestCase):
                                  params={"branch": "main"})
         self.assertEqual(first.status_code, 200, first.text)
         semantic_app = create_app(Settings(self.db_url,
-            "testing-secret-at-least-32-characters-long", "local", "fake-semantic-model"))
+            "testing-secret-at-least-32-characters-long", embedding_model="fake-semantic-model"))
         with patch("app.rag._model", return_value=FakeSemanticModel()), TestClient(semantic_app) as client:
-            stale = client.get(f"/repositories/{alpha}/sync-schedule", headers=self.member_headers,
+            stale = client.get(f"/repositories/{alpha}/sync-status", headers=self.member_headers,
                                params={"branch": "main"})
             self.assertTrue(stale.json()["needs_reindex"])
             before = client.post(f"/repositories/{alpha}/chat", headers=self.member_headers,
@@ -602,37 +560,32 @@ class DevHiveFlowTest(unittest.TestCase):
         self.assertEqual(first.status_code, 201, first.text)
         duplicate = self.client.post(f"/repositories/{alpha}/tcc", headers=self.owner_headers, json=payload)
         self.assertEqual(duplicate.status_code, 409)
-        found = self.client.get(f"/repositories/{alpha}/search", headers=self.owner_headers,
-                                params={"q": "permission context"})
-        self.assertTrue(any(c["kind"] == "tcc" for c in found.json()["citations"]))
+        found = self.search(alpha, self.owner, "permission context")
+        self.assertTrue(any(c["kind"] == "tcc" for c in found["citations"]))
         logout = self.client.post("/auth/logout", headers=self.owner_headers)
         self.assertEqual(logout.status_code, 204)
         self.assertEqual(self.client.get("/auth/me", headers=self.owner_headers).status_code, 401)
 
-    def test_github_profile_must_match_token_and_lists_eligible_repositories(self):
-        token = "owner-github-token-with-many-characters"
-        bad = self.client.put("/auth/github", headers=self.owner_headers,
-                              json={"token": token, "profile_url": "https://github.com/someone-else"})
-        self.assertEqual(bad.status_code, 422)
-        good = self.client.put("/auth/github", headers=self.owner_headers,
-                               json={"token": token, "profile_url": f"https://github.com/{token}"})
-        self.assertEqual(good.status_code, 200, good.text)
-        self.assertEqual(self.client.get("/auth/me", headers=self.owner_headers).json()["github_login"], token)
+    def test_a_connected_account_shows_its_login_and_lists_eligible_repositories(self):
+        token = "owner-github-token-with-many-characters"  # connected in setUp, the way a sign-in connects it
+        me = self.client.get("/auth/me", headers=self.owner_headers).json()
+        self.assertEqual((me["github_connected"], me["github_login"]), (True, token))
         repos = self.client.get("/auth/github/repositories", headers=self.owner_headers)
         self.assertEqual([r["full_name"] for r in repos.json()], ["team/alpha", "team/beta"])
 
     def test_supabase_invitation_acceptance_reads_all_project_repositories(self):
         alpha, beta = self.link("alpha"), self.link("beta")
-        invite_path = f"/projects/{self.project_id}/invitations"
+        people_path = f"/projects/{self.project_id}/people"
         payload = {"email": "invited@example.com", "role_id": self.contributor_role}
-        with patch("app.routes.projects.send_invitation") as send:
-            denied = self.client.post(invite_path, headers=self.member_headers, json=payload)
+        with patch("app.routes.people.send_invitation") as send:
+            denied = self.client.post(people_path, headers=self.member_headers, json=payload)
             self.assertEqual(denied.status_code, 403)
             send.assert_not_called()
-            invited = self.client.post(invite_path, headers=self.owner_headers, json=payload)
+            invited = self.client.post(people_path, headers=self.owner_headers, json=payload)
             self.assertEqual(invited.status_code, 201, invited.text)
+            self.assertEqual(invited.json()["status"], "pending")
             send.assert_called_once()
-        self.assertEqual(len(self.client.get(invite_path, headers=self.owner_headers).json()), 1)
+        self.assertEqual(len(self.client.get(people_path, headers=self.owner_headers).json()["pending"]), 1)
         verified = {"id": "supabase-person-1", "email": "invited@example.com",
                     "email_confirmed_at": "2026-10-08T00:00:00Z", "user_metadata": {"name": "Invited"}}
         with patch("app.routes.auth.verified_user", return_value=verified):
@@ -643,18 +596,20 @@ class DevHiveFlowTest(unittest.TestCase):
         self.assertEqual({r["id"] for r in self.client.get(
             f"/projects/{self.project_id}/repositories", headers=headers).json()}, {alpha, beta})
         self.assertEqual(self.client.get(f"/repositories/{beta}", headers=headers).status_code, 200)
-        self.assertEqual(self.client.get(invite_path, headers=self.owner_headers).json(), [])
+        self.assertEqual(self.client.get(people_path, headers=self.owner_headers).json()["pending"], [])
 
     def test_canceled_invitation_never_grants_project_access(self):
         alpha = self.link("alpha")
-        invite_path = f"/projects/{self.project_id}/invitations"
-        with patch("app.routes.projects.send_invitation"):
-            invited = self.client.post(invite_path, headers=self.owner_headers, json={
+        people_path = f"/projects/{self.project_id}/people"
+        with patch("app.routes.people.send_invitation"):
+            invited = self.client.post(people_path, headers=self.owner_headers, json={
                 "email": "canceled@example.com", "role_id": self.contributor_role,
             })
         self.assertEqual(invited.status_code, 201, invited.text)
-        self.assertEqual(self.client.get(invite_path, headers=self.member_headers).status_code, 403)
-        canceled = self.client.delete(f"{invite_path}/{invited.json()['id']}", headers=self.owner_headers)
+        seen_by_member = self.client.get(people_path, headers=self.member_headers).json()
+        self.assertEqual((seen_by_member["can_manage"], seen_by_member["pending"]), (False, []))  # waiting invitations are for managers
+        canceled = self.client.delete(f"/projects/{self.project_id}/invites/{invited.json()['invite']['id']}",
+                                      headers=self.owner_headers)
         self.assertEqual(canceled.status_code, 204, canceled.text)
         verified = {"id": "supabase-person-canceled", "email": "canceled@example.com",
                     "email_confirmed_at": "2026-10-08T00:00:00Z"}
@@ -703,30 +658,6 @@ class DevHiveFlowTest(unittest.TestCase):
                 "access_token": "another-verified-recovery-token", "new_password": "new-very-long-test-password"})
         self.assertEqual(reset.status_code, 404)
         self.assertEqual(self.client.get("/auth/me", headers=self.member_headers).status_code, 200)
-
-    @unittest.skipUnless(importlib.util.find_spec("turbovec"), "TurboVec optional dependency not installed")
-    def test_turbovec_retrieval_includes_files_and_ignores_read_denial(self):
-        alpha = self.link("alpha")
-        turbo_app = create_app(Settings(self.db_url, "testing-secret-at-least-32-characters-long", "turbovec"))
-        with TestClient(turbo_app) as client:
-            imported = client.post(f"/repositories/{alpha}/sync", headers=self.owner_headers,
-                                   params={"branch": "main"})
-            self.assertEqual(imported.status_code, 200, imported.text)
-            visible = client.get(f"/repositories/{alpha}/search", headers=self.member_headers,
-                                 params={"q": "visibility"})
-            self.assertEqual(visible.status_code, 200, visible.text)
-            self.assertTrue(visible.json()["citations"])
-            self.assertTrue(any(c["kind"] == "file" for c in client.post(
-                f"/repositories/{alpha}/chat", headers=self.member_headers,
-                json={"message": "access.py membership", "branch": "main"}).json()["citations"]))
-            denied_rule = self.client.put(f"/projects/{self.project_id}/branch-overrides", headers=self.owner_headers,
-                json={"role_id": self.contributor_role, "pattern": "main", "allow": [],
-                      "deny": ["view_memory"]})
-            self.assertEqual(denied_rule.status_code, 422)
-            still_visible = client.get(f"/repositories/{alpha}/search", headers=self.member_headers,
-                                       params={"q": "visibility"})
-            self.assertTrue(still_visible.json()["citations"])
-        turbo_app.state.engine.dispose()
 
 
 if __name__ == "__main__":

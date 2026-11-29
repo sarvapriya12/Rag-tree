@@ -1,4 +1,4 @@
-"""Canonical memory in SQL; hybrid BM25 + dense retrieval with optional Supabase/TurboVec."""
+"""Canonical memory in SQL; hybrid BM25 and dense retrieval."""
 
 import hashlib
 import json
@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from threading import Lock
 from functools import lru_cache
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from .config import Settings
 from .models import BranchEmbeddingState, BranchSnapshot, CommitRecord, FileChunk, MemoryChunk
@@ -23,9 +23,6 @@ except ImportError:  # pragma: no cover
 DIM = 384
 MAX_EMBED_TOKENS = 256  # MiniLM's native limit; a 25-line chunk is about 250 tokens
 RRF_K = 60
-LARGE_CORPUS = 3000
-_TURBO_LOCK = Lock()
-_TURBO_CACHE: dict[str, tuple[tuple, object]] = {}
 _FEATURE_LOCK = Lock()
 _FEATURE_CACHE: dict[str, tuple[tuple, dict]] = {}
 CODE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".kt", ".cs", ".rb",
@@ -40,12 +37,13 @@ before after used use using way make makes made""".split())
 
 
 def embedding_profile(settings: Settings) -> str:
-    return f"semantic-v5:{settings.embedding_model}" if settings.embedding_model else "lexical-v5"
+    if not settings.embedding_model:
+        return "lexical-v6"
+    suffix = f":{settings.embedding_dim}" if settings.embedding_dim > 0 else ""
+    return f"semantic-v6:{settings.embedding_model}{suffix}"
 
 
-def invalidate_turbovec(repository_id: str) -> None:
-    with _TURBO_LOCK:
-        _TURBO_CACHE.pop(repository_id, None)
+def invalidate_index(repository_id: str) -> None:
     with _FEATURE_LOCK:
         _FEATURE_CACHE.pop(repository_id, None)
 
@@ -53,28 +51,56 @@ def invalidate_turbovec(repository_id: str) -> None:
 _MODEL_LOCK = Lock()
 
 
-def _model(name: str):
-    # lru_cache alone lets the startup warm-up and the first question both load the model.
+def _model(name: str, settings: Settings | None = None):
+    truncate_dim = settings.embedding_dim if settings is not None else 0
+    max_tokens = settings.embedding_max_tokens if settings is not None else MAX_EMBED_TOKENS
     with _MODEL_LOCK:
-        return _load_model(name)
+        return _load_model(name, truncate_dim, max_tokens)
 
 
 @lru_cache(maxsize=2)
-def _load_model(name: str):
+def _load_model(name: str, truncate_dim: int = 0, max_tokens: int = MAX_EMBED_TOKENS):
     from sentence_transformers import SentenceTransformer
-    model = SentenceTransformer(name)
-    # Chunks are about 25 lines, so 256 tokens lets the dense vector see nearly all of the code.
-    model.max_seq_length = min(getattr(model, "max_seq_length", None) or MAX_EMBED_TOKENS, MAX_EMBED_TOKENS)
+    kwargs = {"trust_remote_code": True}
+    if truncate_dim > 0:
+        kwargs["truncate_dim"] = truncate_dim
+    try:
+        model = SentenceTransformer(name, **kwargs)
+    except TypeError:
+        model = SentenceTransformer(name)
+    model.max_seq_length = min(getattr(model, "max_seq_length", None) or max_tokens, max_tokens)
     return model
 
 
-def embed_many(bodies: list[str], settings: Settings) -> list[list[float]]:
+def embedding_dim(settings: Settings) -> int:
+    if not settings.embedding_model:
+        return DIM
+    if settings.embedding_dim > 0:
+        return settings.embedding_dim
+    model = _model(settings.embedding_model, settings)
+    dim = getattr(model, "get_sentence_embedding_dimension", lambda: DIM)()
+    return int(dim) if dim else DIM
+
+
+def _prompt_name(model, is_query: bool) -> str | None:
+    prompts = getattr(model, "prompts", None)
+    if not isinstance(prompts, dict):
+        return None
+    candidates = ("nl2code_query", "query") if is_query else ("nl2code_document", "document", "passage")
+    return next((name for name in candidates if name in prompts), None)
+
+
+def embed_many(bodies: list[str], settings: Settings, *, is_query: bool = False) -> list[list[float]]:
     if not bodies:
         return []
     if settings.embedding_model:
-        rows = _model(settings.embedding_model).encode(bodies, normalize_embeddings=True)
-        if any(len(row) != DIM for row in rows):
-            raise ValueError(f"Embedding model must return {DIM} dimensions")
+        model = _model(settings.embedding_model, settings)
+        prompt_name = _prompt_name(model, is_query)
+        rows = model.encode(bodies, normalize_embeddings=True, prompt_name=prompt_name) if prompt_name else model.encode(
+            bodies, normalize_embeddings=True)
+        expected = embedding_dim(settings)
+        if any(len(row) != expected for row in rows):
+            raise ValueError(f"Embedding model must return {expected} dimensions")
         return [[float(x) for x in row] for row in rows]
     # Stable local fallback for development: lexical feature hashing, not semantic embeddings.
     result = []
@@ -93,7 +119,7 @@ def embed_many(bodies: list[str], settings: Settings) -> list[list[float]]:
 
 
 def embed(body: str, settings: Settings) -> list[float]:
-    return embed_many([body], settings)[0]
+    return embed_many([body], settings, is_query=True)[0]
 
 
 def store_chunk(db: Session, settings: Settings, *, repo_id: str, branch: str,
@@ -104,11 +130,7 @@ def store_chunk(db: Session, settings: Settings, *, repo_id: str, branch: str,
                         embedding_json=json.dumps(vector if vector is not None else embed(body, settings)))
     db.add(chunk)
     db.flush()
-    if settings.rag_backend in {"supabase", "turbovec"} and db.bind.dialect.name == "postgresql":
-        db.execute(text("""INSERT INTO memory_vectors(chunk_id,embedding)
-                       VALUES (:id, CAST(:embedding AS extensions.vector))"""),
-                   {"id": chunk.id, "embedding": chunk.embedding_json})
-    invalidate_turbovec(repo_id)
+    invalidate_index(repo_id)
     return chunk
 
 
@@ -308,10 +330,6 @@ def hybrid_rank(db: Session, settings: Settings, repo_id: str,
     features = _features(db, repo_id, chunks)
     keyword = bm25_scores(features, terms)
     similarity = _cosines(features, query_vec)
-    if len(chunks) > LARGE_CORPUS and settings.rag_backend == "turbovec":
-        # Exact cosine over a huge corpus is slow; let the accelerator choose dense candidates.
-        picked = {_vector_id(c) for c in _rank_turbovec(db, repo_id, chunks, query_vec, 300)}
-        similarity = [s if _vector_id(c) in picked else -1.0 for s, c in zip(similarity, chunks)]
     dense_order = sorted((i for i in range(len(chunks)) if similarity[i] > 0.0),
                          key=lambda i: similarity[i], reverse=True)
     keyword_order = sorted((i for i in range(len(chunks)) if keyword[i] > 0.0),
@@ -339,6 +357,8 @@ def hybrid_rank(db: Session, settings: Settings, repo_id: str,
             fused[i] *= 0.55 + 0.45 * features[i].code_ratio
             if chunk.path.lower().endswith(HEADER_SUFFIXES) and not wants_header:
                 fused[i] *= 0.85
+            if chunk.boilerplate:  # a licence banner or import list: it matches words but explains nothing
+                fused[i] *= 0.6
     minimum = 0.2 if semantic else 0.0
     ordered = [i for i in sorted(fused, key=fused.get, reverse=True)
                if keyword[i] > 0 or similarity[i] >= minimum]
@@ -372,33 +392,6 @@ def commits_touching(db: Session, repo_id: str, branches: list[str], scope: list
         if any(covers(str(item.get("name", "")), scope) for item in files if isinstance(item, dict)):
             found.add(commit.id)
     return found
-
-
-def _rank_turbovec(db: Session, repo_id: str, allowed: list[MemoryChunk | FileChunk],
-                   query_vec: list[float], limit: int):
-    from turbovec import IdMapIndex
-    if not allowed:
-        return []
-    version = _repo_version(db, repo_id)
-    with _TURBO_LOCK:
-        cached = _TURBO_CACHE.get(repo_id)
-        if cached is None or cached[0] != version:
-            all_chunks = db.execute(select(MemoryChunk).where(MemoryChunk.repository_id == repo_id)).scalars().all()
-            all_chunks += db.execute(select(FileChunk).where(FileChunk.repository_id == repo_id)).scalars().all()
-            index = IdMapIndex(dim=DIM, bit_width=4)
-            vectors = np.array([json.loads(c.embedding_json) for c in all_chunks], dtype=np.float32)
-            ids = np.array([_vector_id(c) for c in all_chunks], dtype=np.uint64)
-            index.add_with_ids(vectors, ids)
-            if len(_TURBO_CACHE) >= 16:
-                _TURBO_CACHE.pop(next(iter(_TURBO_CACHE)))
-            _TURBO_CACHE[repo_id] = (version, index)
-        else:
-            index = cached[1]
-        allowlist = np.array([_vector_id(c) for c in allowed], dtype=np.uint64)
-        _, found_ids = index.search(np.array([query_vec], dtype=np.float32),
-                                    k=min(limit, len(allowed)), allowlist=allowlist)
-    by_id = {_vector_id(c): c for c in allowed}
-    return [by_id[int(i)] for i in found_ids[0] if int(i) in by_id]
 
 
 def search(db: Session, settings: Settings, repository_id: str, project, user,

@@ -1,0 +1,73 @@
+/* DevHive design tokens: colours, space, type and control sizes, light and dark. The direction is written down in DESIGN.md.
+   Rules for these colours (every text pair is checked at 4.5:1 and every control or focus colour at 3:1 by
+   scripts/ui-audit/contrast-tokens.py):
+   - text on --accent-soft uses --accent-ink, never --accent;
+   - --line, --line-strong and --accent-line never mark a control boundary: controls use --control-line;
+   - --accent on a light background is crisp cobalt (#1d4ed8) paired with matte near-black solid CTAs (#111318);
+   - every gradient surface pairs low-chroma tones with --grain-svg so gradients read matte, never shiny;
+   - success is never shown by colour alone: it always comes with a check mark or the word. */
+:root {
+  color-scheme: light;
+  --sans: var(--font-sans), "Segoe UI", system-ui, sans-serif;
+  --serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --mono: var(--font-mono), ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  /* Surfaces and lines */
+  --paper: #fafafa; --surface: #ffffff; --sunken: #f3f4f6; --hover: #ebedf0;
+  --line: #e2e5ea; --line-strong: #c8cdd6; --control-line: #6e7582; /* control borders need 3:1 on paper, sunken and tinted fills (WCAG 1.4.11) */
+  /* Text: every pair below is at least 4.5:1 on paper, surface and sunken */
+  --ink: #0b0d12; --ink-2: #2d323b; --muted: #585f6b;
+  /* Cobalt interactive accent + matte near-black primary CTAs (WCAG AA compliant) */
+  --accent: #1d4ed8; --accent-soft: #eef2ff; --accent-line: #bfdbfe; --accent-ink: #1e3a8a;
+  --accent-solid: #111318; --accent-solid-hover: #1d4ed8; --on-accent: #ffffff;
+  --mark: #dbeafe; --mark-line: #1d4ed8; --mark-ink: #0b0d12;
+  --ok: var(--accent-ink); --ok-soft: var(--accent-soft); --ok-ink: var(--accent-ink);
+  --warn: #92400e; --warn-soft: #fef3c7; --warn-ink: #78350f;
+  --danger: #b91c1c; --danger-soft: #fee2e2; --danger-ink: #7f1d1d;
+  /* Code panels follow the theme: light here, dark below */
+  --code-bg: #f8fafc; --code-toolbar: #f1f5f9; --code-mark: #e4eeff; --code-gutter: #4e5968;
+  --tok-plain: #0f172a; --tok-comment: #4e5968; --tok-keyword: #1d4ed8; --tok-string: #0a5c56;
+  --tok-number: #92400e; --tok-function: #5b21b6; --tok-punct: #475569; --tok-tag: #1d4ed8;
+  --icon-folder: var(--accent); --icon-file: var(--muted);
+  --overlay: #0b0d1266; --shadow: #0b0d121a;
+  /* Matte grained gradient layers (SVG fractalNoise texture over low-chroma gradients; zero specular shine) */
+  --grain-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23g)' opacity='0.28'/%3E%3C/svg%3E");
+  --accent-tint: var(--grain-svg), linear-gradient(180deg, #eef3ff 0%, #e5ecfc 100%);
+  --surface-field: var(--grain-svg), linear-gradient(180deg, #f5f6f8 0%, #eceef2 100%);
+  --cobalt-field: var(--grain-svg), radial-gradient(circle at 22% 24%, #2b54b8 0%, #214299 58%, #183073 100%);
+  --noir-field: var(--grain-svg), linear-gradient(180deg, #0c0e13 0%, #06070a 100%);
+  /* Layout */
+  --header-h: 52px; --context-h: 40px; --drawer-w: 280px; --page-max: 1200px;
+
+  /* Space on a 4px grid */
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px; --space-6: 32px; --space-7: 48px;
+  --radius-sm: 4px; --radius: 6px; --radius-lg: 8px;
+  /* One type scale. Nothing is set below 12px. Answers are read at 16px. */
+  --fs-xs: 12px; --fs-sm: 13px; --fs-body: 14px; --fs-read: 16px; --fs-lg: 18px; --fs-xl: 20px; --fs-2xl: 24px;
+  /* Control heights: 36 by default, 32 for dense rows, 44 on touch screens (WCAG 2.5.8 asks 24, platform guides 44-48) */
+  --control: 36px; --control-sm: 32px; --control-xs: 28px; /* the chat's compact controls */
+  --measure: 56ch; /* about 70 characters of running text */
+}
+@media (pointer: coarse) { :root { --control: 44px; --control-sm: 44px; --control-xs: 44px; } }
+/* Dark theme. The inline script in app/layout.tsx sets data-theme to the resolved choice before first paint.
+   Every text pair here is at least 4.5:1 and every control border at least 3:1 (checked the same way as the light set).
+   --ok*, --icon-* and the layout tokens follow the light definitions through var(). */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #07080a; --surface: #0f1116; --sunken: #171a21; --hover: #1e222b;
+  --line: #232732; --line-strong: #323846; --control-line: #7a8394;
+  --ink: #f4f6fa; --ink-2: #c8ceda; --muted: #9199a8;
+  --accent: #60a5fa; --accent-soft: #131f3a; --accent-line: #264380; --accent-ink: #93c5fd;
+  --accent-solid: #2563eb; --accent-solid-hover: #1d4ed8; --on-accent: #ffffff;
+  --mark: #172554; --mark-line: #60a5fa; --mark-ink: #f4f6fa;
+  --warn: #fbbf24; --warn-soft: #2e2008; --warn-ink: #fde68a;
+  --danger: #f87171; --danger-soft: #311214; --danger-ink: #fecaca;
+  --code-bg: #0b0d12; --code-toolbar: #171a21; --code-mark: #172554; --code-gutter: #94a3b8;
+  --tok-plain: #f4f6fa; --tok-comment: #94a3b8; --tok-keyword: #93c5fd; --tok-string: #6ee7b7;
+  --tok-number: #fcd34d; --tok-function: #c4b5fd; --tok-punct: #cbd5e1; --tok-tag: #93c5fd;
+  --overlay: #000000aa; --shadow: #00000077;
+  --accent-tint: var(--grain-svg), linear-gradient(180deg, #131c31 0%, #0e1526 100%);
+  --surface-field: var(--grain-svg), linear-gradient(180deg, #13161d 0%, #0c0e13 100%);
+  --cobalt-field: var(--grain-svg), radial-gradient(circle at 22% 24%, #1d3c8a 0%, #142a63 58%, #0d1b42 100%);
+  --noir-field: var(--grain-svg), linear-gradient(180deg, #0b0d12 0%, #050608 100%);
+}

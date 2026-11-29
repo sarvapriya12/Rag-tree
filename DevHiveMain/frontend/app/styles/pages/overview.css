@@ -1,0 +1,62 @@
+/* Overview page: getting-started checklist, repository grid and cards, and the drawer's AI, unlink and policy parts.
+   Breakpoints: 760px (phone) only. */
+
+.overview { display: grid; gap: var(--space-5); }
+.overview__heading { margin-bottom: var(--space-3); }
+.overview__footer { margin: 0; }
+.about { max-width: none; margin: calc(-1 * var(--space-2)) 0 0; padding: var(--space-4) var(--space-5); border: 1px solid #232732; border-radius: var(--radius-lg); background: var(--noir-field); color: #e2e6ee; }
+.about a { color: #93c5fd; font-weight: 600; }
+
+/* Getting started */
+.checklist .section-heading { margin-bottom: var(--space-2); }
+.checklist .section-heading p { margin: 0; }
+.checklist ol { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.checklist li { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); padding: var(--space-3) 0; border-top: 1px solid var(--line); }
+.checklist li:first-child { border-top: 0; }
+.checklist small { display: block; color: var(--muted); font-size: var(--fs-sm); line-height: 1.45; }
+.checklist__mark { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--control-line); font-size: var(--fs-sm); font-weight: 600; color: var(--muted); }
+.checklist li.done .checklist__mark { background: var(--ok-soft); border-color: var(--ok); color: var(--ok-ink); }
+.checklist li.done strong { color: var(--muted); text-decoration: line-through; }
+
+.empty-welcome { max-width: 520px; margin: 96px auto; }
+.empty-welcome p:last-child { color: var(--muted); line-height: 1.6; }
+
+/* Repositories: a card is one link with a name, where it lives, and one state line */
+.repo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--space-3); }
+.repo-card { display: grid; align-content: start; gap: 2px; min-width: 0; padding: var(--space-4); text-align: left; color: inherit; background: var(--surface-field); border: 1px solid var(--line); border-radius: var(--radius-lg); transition: border-color .16s ease, box-shadow .16s ease; }
+.repo-card:hover { border-color: var(--accent); box-shadow: 0 2px 10px var(--shadow); text-decoration: none; }
+.repo-card__top { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); }
+.repo-card strong { min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-read); }
+.repo-card__tag { flex: none; color: var(--muted); font-size: var(--fs-xs); }
+.repo-card small { color: var(--muted); font-family: var(--mono); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.repo-card__state { display: flex; align-items: center; gap: 6px; margin-top: var(--space-3); color: var(--muted); font-size: var(--fs-sm); }
+.repo-card__state--warn { color: var(--warn); }
+.repo-card__state--danger { color: var(--danger); }
+.repo-card__icon { flex: none; }
+
+/* Drawer: the parts inside Add repository and Workspace read one step below the section heading */
+.ov-tools h3 { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); }
+.ov-tools h3:not(:first-child) { margin-top: var(--space-3); }
+.ov-tools .divider { margin: var(--space-2) 0; }
+
+/* Drawer: AI and models */
+.ai { display: grid; gap: var(--space-3); }
+.ai p { margin: 0; }
+.ai__list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.ai__list li { display: grid; gap: 1px; padding-bottom: var(--space-2); border-bottom: 1px solid var(--line); }
+.ai__list li:last-child { padding-bottom: 0; border-bottom: 0; }
+.ai__list span { color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+
+/* Drawer: workspace (unlink and AI policy) */
+.unlink { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.unlink__row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--control-sm); }
+.unlink__name { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: var(--fs-sm); }
+.unlink .confirm p { font-size: var(--fs-sm); }
+.overview-check { display: flex; align-items: flex-start; min-height: var(--control-sm); gap: var(--space-2); color: var(--ink); font-size: var(--fs-body); font-weight: 400; }
+.overview-check input { margin-top: 2px; }
+
+@media (max-width: 760px) {
+  .checklist li { grid-template-columns: 28px minmax(0, 1fr); }
+  .checklist li .button { grid-column: 2; justify-self: start; }
+  .repo-grid { grid-template-columns: 1fr; }
+}

@@ -1,20 +1,27 @@
 import re
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import and_, or_, select
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..deps import current_user, get_db
-from ..models import (AuditEvent, BranchOverride, Membership, Project,
-                      Role, User, Invitation)
+from ..models import (AnswerCache, AuditEvent, BranchOverride, BranchSnapshot, Membership, Project, QuestionLog,
+                      Repository, Role, User, WorkspaceSettings)
 from ..config import Settings
 from ..deps import get_settings
-from ..permissions import (BRANCH_PERMISSIONS, ROLE_PERMISSIONS, DEFAULT_ROLES, Permission, effective_bits,
-                           log, owner_only, project_for, require_permission)
-from ..schemas import BranchOverrideIn, InvitationIn, MembershipIn, ProjectIn, RoleIn
-from ..supabase_auth import send_invitation
+from ..permissions import (BRANCH_PERMISSIONS, DEFAULT_BRANCH_RULES, ROLE_PERMISSIONS, DEFAULT_ROLES, Permission,
+                           effective_bits, log, owner_only, project_for, repo_limit, require_permission)
+from .. import health, sync_jobs, usage
+from ..providers import PROVIDERS
+from ..router import workspace_policy
+from ..cadence import get_effective_policy, upsert_policy
+from ..schemas import AiPolicyIn, BranchOverrideIn, CCTBPolicyIn, ProjectIn, ProjectRenameIn, RoleIn
+from .auth import provider_state
+from .repositories import is_read_only, repo_json
 
 
 router = APIRouter(tags=["Projects and permissions"])
+GITHUB_WRITES = Permission.PUSH | Permission.MERGE | Permission.CREATE_BRANCH  # stored in old roles, no longer offered
 
 
 def bits_from_names(names: list[str]) -> int:
@@ -40,7 +47,9 @@ def project_json(project: Project, owner: bool) -> dict:
 
 @router.get("/permissions")
 def permissions_catalog():
-    return [{"name": p.name.lower(), "bit": int(p)} for p in Permission if ROLE_PERMISSIONS & p]
+    """The permissions a role can be given. DevHive no longer writes to GitHub, so push, merge and create_branch are
+    not offered; roles that already hold them keep them (see role_json and bits_from_names)."""
+    return [{"name": p.name.lower(), "bit": int(p)} for p in Permission if ROLE_PERMISSIONS & p and not GITHUB_WRITES & p]
 
 
 @router.post("/projects", status_code=201)
@@ -56,12 +65,7 @@ def create_project(body: ProjectIn, db: Session = Depends(get_db), user: User = 
         roles[name] = role
     db.flush()
     # Branch exceptions layer on top of each role's base permission bits.
-    for name, pattern, deny in [
-        ("Contributor", "main", Permission.PUSH | Permission.MERGE),
-        ("Contributor", "development", Permission.PUSH | Permission.MERGE),
-        ("Developer", "main", Permission.PUSH | Permission.MERGE),
-        ("Observer", "*", Permission.PUSH | Permission.MERGE | Permission.WRITE_TCC),
-    ]:
+    for name, pattern, deny in DEFAULT_BRANCH_RULES:
         db.add(BranchOverride(project_id=project.id, role_id=roles[name].id,
                               pattern=pattern, allow_bits=0, deny_bits=int(deny)))
     log(db, project.id, user.id, "project.create", project.id, True)
@@ -78,11 +82,102 @@ def list_projects(db: Session = Depends(get_db), user: User = Depends(current_us
             if p.owner_id == user.id or effective_bits(db, p, user) & int(Permission.VIEW_PROJECT)]
 
 
+def project_with_permissions(db: Session, project: Project, user: User) -> dict:
+    bits = effective_bits(db, project, user)
+    return {**project_json(project, project.owner_id == user.id),
+            "permissions": [perm.name.lower() for perm in Permission if bits & perm]}
+
+
+def policy_for(db: Session, project: Project, user: User) -> dict:
+    """The workspace's AI policy as the pages show it; only the owner can change it."""
+    answers, summaries = workspace_policy(db, project.id)
+    return {"remote_answers": answers, "remote_summaries": summaries, "can_change": project.owner_id == user.id}
+
+
 @router.get("/projects/{project_id}")
 def get_project(project_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    p = project_for(db, project_id, user)
-    return {**project_json(p, p.owner_id == user.id),
-            "permissions": [perm.name.lower() for perm in Permission if effective_bits(db, p, user) & perm]}
+    return project_with_permissions(db, project_for(db, project_id, user), user)
+
+
+@router.patch("/projects/{project_id}")
+def rename_project(project_id: str, body: ProjectRenameIn,
+                   db: Session = Depends(get_db), user: User = Depends(current_user)):
+    project = owner_only(db, project_id, user)
+    project.name = body.name.strip()
+    log(db, project.id, user.id, "project.rename", project.id, True)
+    db.commit()
+    return project_with_permissions(db, project, user)
+
+
+@router.get("/projects/{project_id}/overview")
+def project_overview(project_id: str, db: Session = Depends(get_db), user: User = Depends(current_user),
+                     settings: Settings = Depends(get_settings)):
+    """Everything the Overview page shows, in one call: repositories with their sync state and the checklist."""
+    project = project_for(db, project_id, user)
+    require_permission(db, project, user, Permission.VIEW_PROJECT)
+    limit = repo_limit(db, project, user)  # people limited to some repositories see only those
+    rows = [r for r in db.execute(select(Repository).where(Repository.project_id == project_id)
+                                  .order_by(Repository.created_at.desc())).scalars() if limit is None or r.id in limit]
+    repositories = []
+    for repo in rows:
+        status = sync_jobs.status_json(db, settings, repo.id, repo.default_branch)
+        status.pop("weekly")  # the schedule is the same for every repository: it is sent once below
+        repositories.append({**repo_json(repo, is_read_only(db, repo.id)), "status": status})
+    synced = db.execute(select(BranchSnapshot.repository_id).where(
+        BranchSnapshot.repository_id.in_([r.id for r in rows])).limit(1)).first() is not None if rows else False
+    asked = db.execute(select(QuestionLog.id).where(QuestionLog.project_id == project_id,
+                                                    QuestionLog.user_id == user.id).limit(1)).first() is not None
+    teammate = db.execute(select(Membership.user_id).where(Membership.project_id == project_id).limit(1)).first() is not None
+    return {"project": project_with_permissions(db, project, user), "repositories": repositories,
+            "checklist": {"github_connected": bool(user.github_token_ciphertext), "has_repository": bool(rows),
+                          "synced_any": synced, "asked_any": asked, "has_teammate": teammate},
+            "weekly_sync": sync_jobs._weekly(settings)}
+
+
+@router.get("/projects/{project_id}/ai")
+def project_ai(project_id: str, db: Session = Depends(get_db), user: User = Depends(current_user),
+               settings: Settings = Depends(get_settings)):
+    """Which models answer for this workspace, what they cost today, and the workspace's AI policy."""
+    project = project_for(db, project_id, user)
+    require_permission(db, project, user, Permission.VIEW_PROJECT)
+    spent = usage.used_today(db, project_id)
+    rows = []
+    for name in PROVIDERS:
+        state = provider_state(db, settings, user, name)
+        rows.append({"provider": name, "label": state["label"], "model": state["model"], "shared": state["shared"],
+                     "personal": state["configured"], "tokens_today": spent.get(name, {}).get("tokens", 0),
+                     "calls_today": spent.get(name, {}).get("calls", 0), "free": False})
+    rows.append({"provider": "ollama", "label": "Local model (Ollama)", "model": settings.ollama_model or None,
+                 "shared": False, "personal": False, "tokens_today": spent.get("ollama", {}).get("tokens", 0),
+                 "calls_today": spent.get("ollama", {}).get("calls", 0), "free": True,
+                 "local": health.local_model_status(settings)})
+    return {"day": usage.today(), "tokens": sum(r["tokens_today"] for r in rows if not r["free"]),
+            "daily_cap": settings.workspace_daily_tokens or None, "providers": rows,
+            "policy": policy_for(db, project, user),
+            "extras": {"embedding_mode": "semantic" if settings.embedding_model else "lexical",
+                       "reranker": health.reranker_status(settings), "intent_model": health.intent_model_status(settings),
+                       "query_expansion": settings.query_expansion}}
+
+
+@router.put("/projects/{project_id}/ai-policy")
+def set_ai_policy(project_id: str, body: AiPolicyIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Owner only: allow or forbid sending this workspace's code to outside AI, for answers and for background summaries."""
+    project = owner_only(db, project_id, user)
+    row = db.get(WorkspaceSettings, project_id)
+    answers_were_on = row is None or bool(row.remote_answers)  # no row means allowed
+    if row is None:
+        row = WorkspaceSettings(project_id=project_id)
+        db.add(row)
+    row.remote_answers, row.remote_summaries = body.remote_answers, body.remote_summaries
+    row.updated_at, row.updated_by = datetime.now(timezone.utc), user.id
+    if answers_were_on and not body.remote_answers:
+        # Answers written by outside AI under the old setting must not be served afterwards. Same transaction as the change.
+        db.execute(delete(AnswerCache).where(AnswerCache.repository_id.in_(
+            select(Repository.id).where(Repository.project_id == project_id))))
+    log(db, project_id, user.id, "ai_policy.update", project_id, True,
+        f"answers={str(body.remote_answers).lower()};summaries={str(body.remote_summaries).lower()}")
+    db.commit()
+    return policy_for(db, project, user)
 
 
 @router.get("/projects/{project_id}/roles")
@@ -128,107 +223,6 @@ def update_role(project_id: str, role_id: str, body: RoleIn,
     return role_json(role)
 
 
-@router.get("/projects/{project_id}/members")
-def list_members(project_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    project = project_for(db, project_id, user)
-    require_permission(db, project, user, Permission.VIEW_PROJECT)
-    owner = db.get(User, project.owner_id)
-    result = [{"user_id": owner.id, "email": owner.email, "name": owner.name,
-               "role_id": None, "role_name": "Owner", "is_owner": True}]
-    rows = db.execute(select(Membership, User, Role).join(User, User.id == Membership.user_id)
-                      .join(Role, Role.id == Membership.role_id)
-                      .where(Membership.project_id == project_id)).all()
-    return result + [{"user_id": u.id, "email": u.email, "name": u.name,
-                      "role_id": role.id, "role_name": role.name, "is_owner": False}
-                     for _, u, role in rows]
-
-
-@router.get("/projects/{project_id}/invitations")
-def list_invitations(project_id: str, db: Session = Depends(get_db),
-                     user: User = Depends(current_user)):
-    owner_only(db, project_id, user)
-    rows = db.execute(select(Invitation).where(Invitation.project_id == project_id)
-                      .order_by(Invitation.created_at.desc())).scalars()
-    return [{"id": row.id, "email": row.email, "role_id": row.role_id,
-             "created_at": row.created_at.isoformat()}
-            for row in rows]
-
-
-@router.post("/projects/{project_id}/invitations", status_code=201)
-def invite_member(project_id: str, body: InvitationIn,
-                  db: Session = Depends(get_db), user: User = Depends(current_user),
-                  settings: Settings = Depends(get_settings)):
-    project = owner_only(db, project_id, user)
-    email = body.email.strip().lower()
-    if db.execute(select(User.id).where(User.email == email)).first():
-        raise HTTPException(409, "This person already has a DevHive account. Add them as a member directly.")
-    role = db.get(Role, body.role_id)
-    if role is None or role.project_id != project.id:
-        raise HTTPException(404, "Role not found in this project")
-    row = db.execute(select(Invitation).where(
-        Invitation.project_id == project.id, Invitation.email == email)).scalar_one_or_none()
-    send_invitation(settings, email)
-    if row:
-        row.role_id, row.invited_by = body.role_id, user.id
-    else:
-        row = Invitation(project_id=project.id, email=email, role_id=body.role_id,
-                         invited_by=user.id)
-        db.add(row)
-    db.flush()
-    log(db, project.id, user.id, "invitation.send", row.id, True, email)
-    db.commit()
-    return {"id": row.id, "email": row.email, "role_id": row.role_id,
-            "created_at": row.created_at.isoformat()}
-
-
-@router.delete("/projects/{project_id}/invitations/{invitation_id}", status_code=204)
-def cancel_invitation(project_id: str, invitation_id: str,
-                      db: Session = Depends(get_db), user: User = Depends(current_user)):
-    owner_only(db, project_id, user)
-    row = db.get(Invitation, invitation_id)
-    if row is None or row.project_id != project_id:
-        raise HTTPException(404, "Invitation not found")
-    db.delete(row)
-    log(db, project_id, user.id, "invitation.cancel", invitation_id, True)
-    db.commit()
-
-
-@router.put("/projects/{project_id}/members")
-def set_member(project_id: str, body: MembershipIn,
-               db: Session = Depends(get_db), user: User = Depends(current_user)):
-    project = owner_only(db, project_id, user)
-    target = db.execute(select(User).where(User.email == body.email.strip().lower())).scalar_one_or_none()
-    if target is None:
-        raise HTTPException(404, "User must register before joining the project")
-    if target.id == project.owner_id:
-        raise HTTPException(409, "The project owner has a fixed owner role")
-    role = db.get(Role, body.role_id)
-    if role is None or role.project_id != project_id:
-        raise HTTPException(404, "Role not found in this project")
-    member = db.get(Membership, (project_id, target.id))
-    if member:
-        member.role_id = role.id
-    else:
-        db.add(Membership(project_id=project_id, user_id=target.id, role_id=role.id))
-    log(db, project_id, user.id, "member.set", target.id, True, role.name)
-    db.commit()
-    return {"user_id": target.id, "email": target.email, "role_id": role.id, "role_name": role.name}
-
-
-@router.delete("/projects/{project_id}/members/{member_id}", status_code=204)
-def remove_member(project_id: str, member_id: str,
-                  db: Session = Depends(get_db), user: User = Depends(current_user)):
-    project = owner_only(db, project_id, user)
-    if member_id == project.owner_id:
-        raise HTTPException(409, "Owner cannot be removed")
-    member = db.get(Membership, (project_id, member_id))
-    if member is None:
-        raise HTTPException(404, "Member not found")
-    db.delete(member)
-    log(db, project_id, user.id, "member.remove", member_id, True)
-    db.commit()
-
-
 @router.get("/projects/{project_id}/branch-overrides")
 def list_overrides(project_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     project = project_for(db, project_id, user)
@@ -270,10 +264,64 @@ def set_override(project_id: str, body: BranchOverrideIn,
 
 
 @router.get("/projects/{project_id}/audit")
-def project_audit(project_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    owner_only(db, project_id, user)
-    rows = db.execute(select(AuditEvent).where(AuditEvent.project_id == project_id)
-                      .order_by(AuditEvent.created_at.desc()).limit(200)).scalars()
+def project_audit(project_id: str, limit: int = Query(100, ge=1, le=200), before: str | None = None,
+                  before_id: str | None = None,
+                  db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Newest first, one page at a time. For the next page pass the last row's created_at as `before` and its id
+    as `before_id`: the page then continues after that exact row, even when several rows share a timestamp.
+    `before` alone returns only rows strictly older than it."""
+    project = project_for(db, project_id, user)
+    require_permission(db, project, user, Permission.VIEW_AUDIT)  # the owner always holds it
+    query = select(AuditEvent).where(AuditEvent.project_id == project_id)
+    if before_id and not before:
+        raise HTTPException(422, "before_id needs before")
+    if before:
+        try:
+            cutoff = datetime.fromisoformat(before.strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(422, "before must be an ISO date and time") from None
+        cutoff = cutoff.replace(tzinfo=timezone.utc) if cutoff.tzinfo is None else cutoff.astimezone(timezone.utc)
+        older = AuditEvent.created_at < cutoff
+        # Rows are ordered by created_at descending, then id ascending, so "after the cursor" is older, or the same
+        # instant with a larger id.
+        query = query.where(older | ((AuditEvent.created_at == cutoff) & (AuditEvent.id > before_id))
+                            if before_id else older)
+    rows = db.execute(query.order_by(AuditEvent.created_at.desc(), AuditEvent.id).limit(limit)).scalars().all()
+    names = {u.id: u.name for u in db.execute(select(User).where(
+        User.id.in_({r.actor_id for r in rows if r.actor_id}))).scalars()}
     return [{"id": r.id, "action": r.action, "target": r.target, "allowed": r.allowed,
-             "actor_id": r.actor_id, "detail": r.detail, "created_at": r.created_at.isoformat()}
+             "actor_id": r.actor_id, "actor_name": names.get(r.actor_id, "Former member") if r.actor_id else None,
+             "detail": r.detail, "created_at": r.created_at.isoformat()}
             for r in rows]
+
+
+@router.get("/projects/{project_id}/cctb-policy")
+def get_project_cctb_policy(
+    project_id: str,
+    repository_id: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    project = project_for(db, project_id, user)
+    require_permission(db, project, user, Permission.VIEW_PROJECT)
+    return get_effective_policy(db, project.id, repository_id)
+
+
+@router.put("/projects/{project_id}/cctb-policy")
+def update_project_cctb_policy(
+    project_id: str,
+    body: CCTBPolicyIn,
+    repository_id: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    owner_only(db, project_id, user)
+    if repository_id:
+        repo = db.get(Repository, repository_id)
+        if repo is None or repo.project_id != project_id:
+            raise HTTPException(404, "Repository not found in this project")
+    saved = upsert_policy(db, project_id, body.model_dump(), repository_id)
+    log(db, project_id, user.id, "cctb_policy.set", repository_id or project_id, True,
+        f"dev={saved['dev_push_threshold']} repo={saved['repo_push_threshold']} mode={saved['enforcement_mode']}")
+    db.commit()
+    return saved

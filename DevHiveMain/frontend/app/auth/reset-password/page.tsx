@@ -1,5 +1,6 @@
 "use client";
 
+import Brand from "@/components/common/Brand";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { supabaseBrowser } from "@/lib/supabase-browser";
@@ -69,9 +70,9 @@ export default function ResetPasswordPage() {
     }
   }
 
-  return <main className="auth-page"><section className="auth-panel" style={{ margin: "auto" }}>
+  return <main className="auth-page auth-page--solo"><section className="auth-panel auth-panel--solo">
     <div className="auth-card">
-      <div className="brand" style={{ color: "var(--ink)", marginBottom: 32 }}><span className="brand-mark">D</span> DevHive</div>
+      <div className="auth-brand"><Brand /></div>
       <h1>{complete ? "Password updated" : "Choose a new password"}</h1>
       {complete ? <p className="muted" role="status">Your password has been reset. Sign in with the new password.</p> : <>
         <p className="muted">Use at least 12 characters. Your other DevHive sessions will be signed out.</p>

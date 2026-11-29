@@ -6,3 +6,4 @@ generated/
 *.db
 *.db-journal
 tsconfig.tsbuildinfo
+.next-*/

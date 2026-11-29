@@ -1,0 +1,38 @@
+/* Account page: how you sign in, AI keys, appearance, sign out. One calm column of sections. */
+.account-page { display: grid; gap: var(--space-5); max-width: 760px; }
+.account-page .panel > .confirm { margin-top: var(--space-4); }
+.account-secured { border-color: var(--accent); background: var(--accent-soft); }
+.account-secured p { margin: 0; color: var(--accent-ink); font-size: var(--fs-body); max-width: 60ch; }
+.groq-settings .connection-state { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 600; }
+.groq-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.groq-settings .hint a { text-decoration: underline; }
+.account-key { padding-top: var(--space-4); margin-top: var(--space-4); border-top: 1px solid var(--line); }
+.account-key h3 { margin: 0; }
+.account-key .confirm { margin-top: 0; }
+.account-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.account-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-4); padding: var(--space-4) 0; border-top: 1px solid var(--line); }
+.account-row:first-child { border-top: 0; padding-top: 0; }
+.account-row__main { display: flex; align-items: flex-start; gap: var(--space-3); min-width: 0; }
+.account-row__mark { width: 24px; height: 24px; flex: 0 0 24px; margin-top: 2px; }
+.account-row h3 { margin: 0 0 2px; font-size: var(--fs-read); }
+.account-row p { margin: 0; color: var(--muted); font-size: var(--fs-sm); max-width: 56ch; }
+.account-row p.hint { margin-top: var(--space-2); font-size: var(--fs-xs); }
+.account-row dl { display: grid; gap: 2px; margin: var(--space-2) 0 0; font-size: var(--fs-sm); }
+.account-row dl div { display: flex; gap: var(--space-2); }
+.account-row dt { color: var(--muted); }
+.account-row dd { margin: 0; color: var(--ink); }
+.account-row__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+/* The last way to sign in keeps its button, dimmed and unclickable, with the reason beside it. */
+.account-row__actions [aria-disabled="true"] { background: var(--sunken); border-color: var(--control-line); color: var(--muted); cursor: not-allowed; }
+.state-on, .state-off { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.state-on { color: var(--ok); }
+.state-off { color: var(--muted); }
+.state-on::before, .state-off::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.state-off::before { background: transparent; border: 2px solid currentColor; }
+.appearance { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); margin: 0; padding: 0; border: 0; }
+.appearance__option { display: flex; flex-direction: row; align-items: center; gap: var(--space-2); min-height: var(--control); color: var(--ink); font-size: var(--fs-body); font-weight: 400; cursor: pointer; }
+
+@media (max-width: 760px) {
+  .account-row { grid-template-columns: 1fr; }
+  .account-row__actions { justify-content: flex-start; }
+}

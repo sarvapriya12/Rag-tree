@@ -1,0 +1,42 @@
+/* Guide page: what the repository is, where to start, what each folder is for. Breakpoint: 1100px (file pane beside the page). */
+.guide { display: grid; gap: var(--space-6); }
+.guide__section h2 { margin-bottom: var(--space-2); scroll-margin-top: var(--space-4); }
+.guide__section h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--radius-sm); }
+.guide__text { max-width: var(--measure, 70ch); margin: 0; font-size: var(--fs-read); line-height: 1.65; }
+.guide__note { max-width: var(--measure, 70ch); margin: var(--space-2) 0 0; color: var(--muted); font-size: var(--fs-sm); line-height: 1.5; }
+.guide__reading { display: grid; gap: var(--space-3); margin: var(--space-3) 0 0; padding-left: var(--space-5); }
+.guide__reading li span { display: block; margin-top: 2px; color: var(--muted); font-size: var(--fs-sm); }
+.guide__folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-5) var(--space-5); margin: var(--space-3) 0 0; padding: 0; list-style: none; }
+.guide__folder { min-width: 0; padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface-field); }
+.guide__folder code { display: block; overflow-wrap: anywhere; color: var(--ink); font-size: var(--fs-sm); font-weight: 600; }
+.guide__folder p { margin: var(--space-2) 0 var(--space-1); font-size: var(--fs-body); line-height: 1.5; }
+
+/* Drawer: contents and export */
+.guide-contents { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.guide-contents a { display: block; padding: var(--space-1) 0; }
+.guide-export { display: grid; gap: var(--space-2); }
+.guide-export p { margin: 0 0 var(--space-1); }
+
+/* A file opened from "Start here": a panel over the whole page below 1100px, a column beside the guide from 1100px. */
+.guide-layout--file .file-pane { width: 100vw; }
+@media (min-width: 1100px) {
+  .guide-layout--file { display: grid; grid-template-columns: minmax(0, 1fr) clamp(380px, 46%, 580px); gap: var(--space-5); align-items: start; }
+  .guide-layout--file .file-pane { position: sticky; z-index: auto; top: calc(var(--chrome-h) + var(--space-3)); width: auto; height: calc(100vh - var(--chrome-h) - 2 * var(--space-3));
+    overflow: hidden; border: 1px solid var(--line-strong); border-radius: var(--radius-lg); box-shadow: none; }
+}
+
+/* Explain this code: choose what to explain, see what it costs, start; then the walkthrough and its files. Progress and
+   file styles are shared with Ask (ask.css, "Explain runs"). */
+.guide__folder-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); }
+.launcher { display: grid; gap: var(--space-3); max-width: 70ch; padding: var(--space-5); border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface-field); }
+.launcher .guide__note { margin: 0; }
+.launcher__row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+.launcher__row label { font-size: var(--fs-body); font-weight: 600; }
+.launcher__row select { width: auto; min-width: 14rem; max-width: 100%; }
+.launcher__estimate { color: var(--ink); font-size: var(--fs-body); line-height: 1.5; overflow-wrap: anywhere; }
+.launcher__blocked { display: block; padding: var(--space-2) var(--space-3); border-left: 3px solid var(--warn); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn-ink); }
+.launcher__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.walk { display: grid; gap: var(--space-4); margin-top: var(--space-5); padding-top: var(--space-4); border-top: 1px solid var(--line); }
+.walk__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.walk__head h3 { min-width: 0; margin: 0; font-size: var(--fs-read); overflow-wrap: anywhere; }
+.walk__head h3:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--radius-sm); }

@@ -1,0 +1,46 @@
+/* Resets, typography, links, focus, form elements, utility classes, the skip link and reduced motion. */
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+html { scroll-padding-top: calc(var(--header-h) + var(--context-h) + 8px); }
+body { font: 400 var(--fs-body)/1.5 var(--sans); color: var(--ink); background: var(--paper); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { color: var(--muted); cursor: not-allowed; }   /* muted ink, not a faded copy of the live colours: faded text fails 4.5:1 */
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+code, kbd, pre, samp { font-family: var(--mono); }
+h1, h2, h3, h4, p { margin-top: 0; }
+h1 { font-family: var(--serif); font-size: clamp(24px, 2.2vw, 30px); line-height: 1.15; font-weight: 400; letter-spacing: -.02em; margin-bottom: var(--space-2); }
+h2 { font-size: var(--fs-lg); line-height: 1.25; font-weight: 600; margin-bottom: 0; }
+h3 { font-size: var(--fs-read); line-height: 1.3; font-weight: 600; margin-bottom: var(--space-2); }
+h4 { font-size: var(--fs-body); font-weight: 600; }
+h2 + .muted, h2 + p { margin-top: var(--space-2); }
+strong { font-weight: 600; }
+small { font-size: var(--fs-xs); }
+label { display: grid; gap: 6px; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 500; }
+
+input, select, textarea { width: 100%; min-height: var(--control); border: 1px solid var(--control-line); border-radius: var(--radius); background: var(--surface); padding: 6px 10px; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+input[type=checkbox], input[type=radio] { flex: 0 0 18px; width: 18px; height: 18px; min-height: 0; padding: 0; accent-color: var(--accent); }
+textarea { min-height: 84px; resize: vertical; }
+select { padding-right: 28px; }
+
+.muted { color: var(--muted); font-size: var(--fs-body); line-height: 1.55; max-width: var(--measure); }
+.hint { color: var(--muted); font-size: var(--fs-xs); margin: 0; max-width: var(--measure); }
+.stack { display: grid; gap: var(--space-3); }
+.error { color: var(--danger); font-size: var(--fs-sm); margin: 0; }
+
+/* Screen-reader text, the skip link and keyboard focus */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
+.skip-link { position: absolute; z-index: 100; left: var(--space-3); top: -100px; padding: var(--space-2) var(--space-4); border-radius: var(--radius); background: var(--accent-solid); color: var(--on-accent); font-weight: 600; text-decoration: none; }
+.skip-link:focus { top: var(--space-3); }
+
+.spinner { width: 14px; height: 14px; flex: 0 0 14px; border: 2px solid var(--line-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Reduced motion: every rule that animates or transitions switches itself off (the Ask page does its own). Nothing sets scroll-behavior. */
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation: none; }
+}

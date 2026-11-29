@@ -1,0 +1,6 @@
+# Held-out questions written by the project owner, never used for training.
+# Write about 100 questions in your own words, as you would ask DevHive, without looking at query.py
+# or the templates in scripts/make_intent_data.py. One per line: the question, a TAB, then the label.
+# Labels: direct_show (you only want to see the code: "where is X"), direct_history (you only want the
+# commit list: "who changed X"), needs_model (you want an explanation). Lines starting with # are ignored.
+question	label

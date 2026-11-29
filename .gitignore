@@ -6,12 +6,17 @@ __pycache__/
 .env.local
 .venv/
 .pytest_cache/
-# Local databases (user data, encrypted tokens), caches and build output
+# Local databases (monolith & per-service isolated stores), backups, caches and build output
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+*.bak
 .cache/
 node_modules/
 .next/
 tsconfig.tsbuildinfo
-# Large archives (old shared snapshot that bundles model weights)
+# Large archives and read-only user archive
 *.zip
+_archive/
+linkedin/

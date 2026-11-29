@@ -3,17 +3,59 @@ import binascii
 import io
 import re
 import tarfile
+import time
 from urllib.parse import quote
 import httpx
 from fastapi import HTTPException
 
 
 SLUG = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+# GitHub usernames: letters, digits and single hyphens, up to 39 characters, not starting or ending with a hyphen.
+LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
 
 
 def validate_repo_slug(owner: str, name: str) -> None:
     if not SLUG.fullmatch(owner) or not SLUG.fullmatch(name) or owner in {".", ".."} or name in {".", ".."}:
         raise HTTPException(422, "Invalid GitHub repository identifier")
+
+
+def exchange_code(client_id: str, client_secret: str, code: str, verifier: str, redirect_uri: str) -> dict:
+    """Redeem an OAuth code (with its PKCE verifier) for an access token and the scopes it carries."""
+    try:
+        response = httpx.post("https://github.com/login/oauth/access_token", timeout=15, json={
+            "client_id": client_id, "client_secret": client_secret, "code": code,
+            "redirect_uri": redirect_uri, "code_verifier": verifier},
+            headers={"Accept": "application/json", "User-Agent": "DevHive"})
+        payload = response.json()
+    except httpx.RequestError as exc:
+        raise HTTPException(502, "GitHub could not be reached") from exc
+    except ValueError as exc:
+        raise HTTPException(502, "Invalid GitHub response") from exc
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if response.status_code != 200 or not token or payload.get("error"):
+        raise HTTPException(401, "GitHub authorization failed or expired; try again")
+    return {"token": token, "scopes": {scope.strip() for scope in str(payload.get("scope", "")).split(",") if scope.strip()}}
+
+
+def revoke_grant(client_id: str, client_secret: str, token: str) -> bool:
+    """Delete DevHive's authorization at GitHub, which invalidates every token it holds for this person."""
+    try:
+        response = httpx.request("DELETE", f"https://api.github.com/applications/{client_id}/grant", timeout=15,
+                                 auth=(client_id, client_secret), json={"access_token": token},
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "DevHive"})
+    except httpx.RequestError:
+        return False
+    # 404 means the person already removed the grant at GitHub: the goal is met either way.
+    return response.status_code in {204, 404}
+
+
+def _reset_hint(reset: str | None) -> str:
+    """' (resets at 14:32 UTC)' from GitHub's X-RateLimit-Reset header, or nothing."""
+    try:
+        return time.strftime(" (resets at %H:%M UTC)", time.gmtime(int(reset or "")))
+    except (ValueError, OverflowError, OSError):
+        return ""
 
 
 class GitHubClient:
@@ -29,7 +71,10 @@ class GitHubClient:
                     "X-GitHub-Api-Version": "2022-11-28",
                     "User-Agent": "DevHive",
                 })
-            if response.status_code in {401, 403}:
+            if response.status_code in {401, 403, 429}:
+                # 502 on purpose: routes fall back to the synced snapshot on 502/503 only.
+                if response.headers.get("x-ratelimit-remaining") == "0":
+                    raise HTTPException(502, "GitHub rate limit reached" + _reset_hint(response.headers.get("x-ratelimit-reset")))
                 raise HTTPException(502, "GitHub token denied or rate limit reached" if self.token else
                                     "Public GitHub rate limit reached; connect GitHub in Settings")
             if response.status_code == 404:
@@ -42,50 +87,26 @@ class GitHubClient:
         except ValueError as exc:
             raise HTTPException(502, "Invalid GitHub response") from exc
 
-    def write(self, method: str, path: str, body: dict):
-        if not self.token:
-            raise HTTPException(403, "Connect GitHub before writing")
-        try:
-            with httpx.Client(timeout=20, base_url="https://api.github.com", follow_redirects=False) as client:
-                response = client.request(method, path, json=body, headers={
-                    "Authorization": f"Bearer {self.token}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "DevHive"})
-            if response.status_code in {401, 403}:
-                raise HTTPException(403, "Your GitHub account cannot write this branch")
-            if response.status_code in {404, 405, 409, 422}:
-                raise HTTPException(409, "GitHub rejected this write; refresh the branch or file SHA")
-            if response.status_code >= 400:
-                raise HTTPException(502, f"GitHub returned HTTP {response.status_code}")
-            return response.json()
-        except httpx.RequestError as exc:
-            raise HTTPException(502, "GitHub request failed") from exc
-        except ValueError as exc:
-            raise HTTPException(502, "Invalid GitHub response") from exc
-
-    def create_repository(self, name: str, description: str, private: bool):
-        if not self.token:
-            raise HTTPException(403, "Connect GitHub before creating a repository")
-        if not SLUG.fullmatch(name) or name in {".", ".."}:
-            raise HTTPException(422, "Invalid repository name")
-        try:
-            with httpx.Client(timeout=20, base_url="https://api.github.com", follow_redirects=False) as client:
-                response = client.post("/user/repos", json={"name": name, "description": description,
-                    "private": private}, headers={"Authorization": f"Bearer {self.token}",
-                    "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
-                    "User-Agent": "DevHive"})
-            if response.status_code == 422:
-                raise HTTPException(409, "GitHub repository name is unavailable or invalid")
-            if response.status_code in {401, 403}:
-                raise HTTPException(502, "GitHub token cannot create a repository")
-            if response.status_code >= 400:
-                raise HTTPException(502, f"GitHub returned HTTP {response.status_code}")
-            return response.json()
-        except httpx.RequestError as exc:
-            raise HTTPException(502, "GitHub request failed") from exc
-
     def identity(self):
         return self.get("/user")
+
+    def user(self, login: str):
+        """A public GitHub account by username: its stable numeric id, display name and avatar."""
+        if not LOGIN.fullmatch(login):
+            raise HTTPException(422, "Enter a valid GitHub username")
+        return self.get(f"/users/{login}")
+
+    def collaborators(self, owner: str, name: str):
+        """People with access to a repository (needs push access to list; otherwise GitHub says 403/404)."""
+        if not SLUG.fullmatch(owner) or not SLUG.fullmatch(name):
+            raise HTTPException(422, "Invalid repository")
+        rows = self.get(f"/repos/{owner}/{name}/collaborators", {"per_page": 100})
+        return rows if isinstance(rows, list) else []
+
+    def emails(self):
+        """The account's addresses with their verified flag (needs the user:email scope)."""
+        rows = self.get("/user/emails")
+        return rows if isinstance(rows, list) else []
 
     def my_repositories(self):
         rows = []
@@ -112,8 +133,6 @@ class GitHubClient:
             rows.extend(batch)
             if len(batch) < 100:
                 break
-            if len(batch) < 100:
-                break
         return rows
 
     def tree(self, owner: str, name: str, sha: str):
@@ -122,52 +141,9 @@ class GitHubClient:
             raise HTTPException(422, "Invalid tree SHA")
         return self.get(f"/repos/{quote(owner)}/{quote(name)}/git/trees/{sha}", {"recursive": "1"})
 
-    def create_branch(self, owner: str, name: str, source: str, target: str):
-        validate_repo_slug(owner, name)
-        if not source or not target or ".." in source + target:
-            raise HTTPException(422, "Invalid branch")
-        row = self.get(f"/repos/{quote(owner)}/{quote(name)}/branches/{quote(source, safe='/')}")
-        sha = (row.get("commit") or {}).get("sha")
-        if not sha or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
-            raise HTTPException(502, "GitHub returned an invalid source branch")
-        return self.write("POST", f"/repos/{quote(owner)}/{quote(name)}/git/refs",
-                          {"ref": f"refs/heads/{target}", "sha": sha})
-
     def pull_requests(self, owner: str, name: str):
         validate_repo_slug(owner, name)
         return self.get(f"/repos/{quote(owner)}/{quote(name)}/pulls", {"state": "open", "per_page": 100})
-
-    def pull_request(self, owner: str, name: str, number: int):
-        validate_repo_slug(owner, name)
-        return self.get(f"/repos/{quote(owner)}/{quote(name)}/pulls/{number}")
-
-    def create_pull_request(self, owner: str, name: str, head: str, base: str, title: str, body: str):
-        validate_repo_slug(owner, name)
-        return self.write("POST", f"/repos/{quote(owner)}/{quote(name)}/pulls",
-                          {"head": head, "base": base, "title": title, "body": body})
-
-    def merge_pull_request(self, owner: str, name: str, number: int):
-        validate_repo_slug(owner, name)
-        return self.write("PUT", f"/repos/{quote(owner)}/{quote(name)}/pulls/{number}/merge", {})
-
-    def events(self, owner: str, name: str):
-        validate_repo_slug(owner, name)
-        rows = []
-        for page in range(1, 4):
-            batch = self.get(f"/repos/{quote(owner)}/{quote(name)}/events", {"per_page": 100, "page": page})
-            rows.extend(batch)
-            if len(batch) < 100:
-                break
-            if len(batch) < 100:
-                break
-        return rows
-
-    def history(self, owner: str, name: str, branch: str, author: str | None = None):
-        validate_repo_slug(owner, name)
-        params = {"sha": branch, "per_page": 100}
-        if author:
-            params["author"] = author
-        return self.get(f"/repos/{quote(owner)}/{quote(name)}/commits", params)
 
     def commits(self, owner: str, name: str, branch: str, limit: int):
         validate_repo_slug(owner, name)

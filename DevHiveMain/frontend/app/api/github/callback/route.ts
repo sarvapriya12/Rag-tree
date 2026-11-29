@@ -1,7 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { backendFetch, publicOrigin } from "@/lib/backend";
-import { getBrowserSession } from "@/lib/session";
+import { createBrowserSession, getBrowserSession } from "@/lib/session";
+
+const COOKIES = ["devhive_github_state", "devhive_github_verifier", "devhive_github_purpose", "devhive_github_user"];
 
 function equal(a: string, b: string) {
   const left = Buffer.from(a);
@@ -9,45 +11,57 @@ function equal(a: string, b: string) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+// GitHub redirects here after the person approves (or cancels). The code is redeemed by the backend,
+// which holds the client secret, so no access token ever reaches the browser or this server.
 export async function GET(request: NextRequest) {
-  const destination = new URL("/", publicOrigin(request));
-  const response = (reason: string) => {
-    destination.searchParams.set("github_error", reason);
+  const origin = publicOrigin(request);
+  const purpose = request.cookies.get("devhive_github_purpose")?.value === "connect" ? "connect" : "login";
+
+  function leave(path: string, params: Record<string, string>) {
+    const destination = new URL(path, origin);
+    for (const [key, value] of Object.entries(params)) destination.searchParams.set(key, value.slice(0, 200));
     const redirect = NextResponse.redirect(destination);
-    for (const name of ["devhive_github_state", "devhive_github_verifier", "devhive_github_user"])
-      redirect.cookies.set(name, "", { path: "/api/github", maxAge: 0 });
+    for (const name of COOKIES) redirect.cookies.set(name, "", { path: "/api/github", maxAge: 0 });
     return redirect;
-  };
-  const state = request.nextUrl.searchParams.get("state") ?? "";
-  const code = request.nextUrl.searchParams.get("code") ?? "";
+  }
+  const fail = (reason: string, message?: string) => purpose === "login"
+    ? leave("/login", { error: message ?? "GitHub sign-in failed. Please try again." })
+    : leave("/", { github_error: reason, ...(message ? { github_message: message } : {}) });
+
+  const params = request.nextUrl.searchParams;
+  if (params.get("error")) {
+    return params.get("error") === "access_denied"
+      ? fail("cancelled", "You cancelled the GitHub authorization.") : fail("authorization_failed");
+  }
+  const state = params.get("state") ?? "";
+  const code = params.get("code") ?? "";
   const saved = request.cookies.get("devhive_github_state")?.value ?? "";
   const verifier = request.cookies.get("devhive_github_verifier")?.value ?? "";
-  const userId = request.cookies.get("devhive_github_user")?.value ?? "";
-  const session = await getBrowserSession();
-  if (!state || !saved || !equal(state, saved) || !code || !verifier ||
-      !session || session.backendUserId !== userId) return response("authorization_failed");
-  const redirectUrl = process.env.GITHUB_OAUTH_REDIRECT_URL;
-  if (!redirectUrl || new URL(redirectUrl).origin !== publicOrigin(request)) return response("configuration");
+  if (!state || !saved || !equal(state, saved) || !code || !verifier) return fail("authorization_failed");
+
+  const redirectUrl = process.env.GITHUB_OAUTH_REDIRECT_URL || `${origin}/api/github/callback`;
+  if (new URL(redirectUrl).origin !== origin) return fail("configuration");
+  const payload = JSON.stringify({ code, code_verifier: verifier, redirect_uri: redirectUrl });
+  const json = { "Content-Type": "application/json" };
+
   try {
-    const exchange = await fetch("https://github.com/login/oauth/access_token", {
-      method: "POST", cache: "no-store", headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: process.env.GITHUB_CLIENT_ID,
-        client_secret: process.env.GITHUB_CLIENT_SECRET, code, redirect_uri: redirectUrl, code_verifier: verifier }),
-    });
-    const payload = await exchange.json();
-    if (!exchange.ok || !payload.access_token || payload.error ||
-        !(payload.scope ?? "").split(",").map((scope: string) => scope.trim()).includes("repo"))
-      return response("authorization_failed");
-    const stored = await backendFetch("/auth/github", { method: "PUT", headers: {
-      Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ token: payload.access_token }) });
-    if (!stored.ok) return response("connection_failed");
-    destination.searchParams.set("github", "connected");
-    const redirect = NextResponse.redirect(destination);
-    for (const name of ["devhive_github_state", "devhive_github_verifier", "devhive_github_user"])
-      redirect.cookies.set(name, "", { path: "/api/github", maxAge: 0 });
-    return redirect;
+    if (purpose === "login") {
+      const response = await backendFetch("/auth/github/signin", { method: "POST", headers: json, body: payload });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) return fail("sign_in_failed", typeof data.detail === "string" ? data.detail : undefined);
+      await createBrowserSession(data.user.id, data.token, data.expires_at);
+      // A first verified sign-in can secure an account whose email was never confirmed: Account explains it, once.
+      return data.account_secured === true ? leave("/account", { secured: "1" }) : leave("/", {});
+    }
+    const session = await getBrowserSession();
+    const userId = request.cookies.get("devhive_github_user")?.value ?? "";
+    if (!session || session.backendUserId !== userId) return fail("authorization_failed");
+    const response = await backendFetch("/auth/github/connect", { method: "POST", body: payload,
+      headers: { ...json, Authorization: `Bearer ${session.token}` } });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) return fail("connection_failed", typeof data.detail === "string" ? data.detail : undefined);
+    return leave("/", { github: "connected" });
   } catch {
-    return response("connection_failed");
+    return fail("connection_failed");
   }
 }

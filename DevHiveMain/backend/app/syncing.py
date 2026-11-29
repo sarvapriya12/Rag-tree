@@ -1,9 +1,10 @@
 """Shared manual and scheduled branch ingestion."""
 
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import Settings
@@ -11,7 +12,7 @@ from .github import GitHubClient
 from .indexing import index_branch_files
 from .models import BranchEmbeddingState, CommitRecord, MemoryChunk, Project, Repository, now
 from .permissions import log
-from .rag import embed_many, embedding_profile, invalidate_turbovec, store_chunk
+from .rag import embed_many, embedding_profile, invalidate_index, store_chunk
 
 
 # Anonymous GitHub reads allow 60 requests/hour and each imported commit costs one.
@@ -21,12 +22,16 @@ ANON_COMMIT_LIMIT = 5
 def sync_branch(db: Session, settings: Settings, github: GitHubClient,
                 repo: Repository, project: Project, branch: str,
                 limit: int = 10, actor_id: str | None = None,
-                audit_action: str | None = None) -> dict:
+                audit_action: str | None = None,
+                progress: Callable[[str], None] | None = None) -> dict:
+    """`progress` is told "commits", "files" and "saving" as the sync moves on; it must not touch the database."""
+    report = progress or (lambda stage: None)
     profile = embedding_profile(settings)
     state = db.get(BranchEmbeddingState, (repo.id, branch))
     rebuild = state is None or state.profile != profile
     if not github.token:
         limit = min(limit, ANON_COMMIT_LIMIT)
+    report("commits")
     summaries = github.commits(repo.github_owner, repo.github_name, branch, limit)
     head_detail = github.commit(repo.github_owner, repo.github_name, summaries[0]["sha"]) if summaries else None
     imported = 0
@@ -49,11 +54,6 @@ def sync_branch(db: Session, settings: Settings, github: GitHubClient,
             MemoryChunk.repository_id == repo.id, MemoryChunk.branch == branch)).scalars().all()
         for chunk, vector in zip(old, embed_many([c.body for c in old], settings)):
             chunk.embedding_json = json.dumps(vector)
-            if settings.rag_backend in {"supabase", "turbovec"} and db.bind.dialect.name == "postgresql":
-                db.execute(text("""INSERT INTO memory_vectors(chunk_id, embedding)
-                    VALUES (:id, CAST(:embedding AS extensions.vector))
-                    ON CONFLICT (chunk_id) DO UPDATE SET embedding=EXCLUDED.embedding"""),
-                    {"id": chunk.id, "embedding": chunk.embedding_json})
     created: list[tuple[CommitRecord, str]] = []
     for sha in fresh:
         detail = details[sha]
@@ -82,10 +82,12 @@ def sync_branch(db: Session, settings: Settings, github: GitHubClient,
     for (commit, body), vector in zip(created, embed_many([b for _, b in created], settings)):
         store_chunk(db, settings, repo_id=repo.id, branch=branch, commit_id=commit.id,
                     kind="commit", body=body, vector=vector)
-    snapshot = {"indexed_files": 0, "file_chunks": 0, "snapshot_sha": None, "partial": False}
+    snapshot = {"indexed_files": 0, "file_chunks": 0, "snapshot_sha": None, "partial": False,
+                "eligible_files": None, "file_cap": None, "reasons": []}
     if head_detail:
         tree_sha = ((head_detail.get("commit") or {}).get("tree") or {}).get("sha")
         if tree_sha:
+            report("files")
             snapshot = index_branch_files(db, settings, github, repo, branch,
                                           summaries[0]["sha"], tree_sha, force=rebuild)
     if state is None:
@@ -93,9 +95,13 @@ def sync_branch(db: Session, settings: Settings, github: GitHubClient,
     else:
         state.profile = profile
         state.updated_at = now()
-    log(db, project.id, actor_id, audit_action or ("repository.sync" if actor_id else "repository.sync.scheduled"),
-        branch, True, f"imported={imported}", repository_id=repo.id)
+    report("saving")
+    from sqlalchemy import inspect as sa_inspect
+
+    if sa_inspect(db.get_bind()).has_table("audit_events"):
+        log(db, project.id, actor_id, audit_action or ("repository.sync" if actor_id else "repository.sync.scheduled"),
+            branch, True, f"imported={imported}", repository_id=repo.id)
     db.commit()
-    invalidate_turbovec(repo.id)
+    invalidate_index(repo.id)
     return {"branch": branch, "imported": imported, "examined": len(summaries),
             "embedding_profile": profile, "rebuilt_embeddings": rebuild, **snapshot}

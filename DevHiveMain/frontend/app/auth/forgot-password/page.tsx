@@ -1,5 +1,6 @@
 "use client";
 
+import Brand from "@/components/common/Brand";
 import { FormEvent, useState } from "react";
 import Link from "next/link";
 import { sendPasswordRecovery } from "@/lib/supabase-browser";
@@ -24,9 +25,9 @@ export default function ForgotPasswordPage() {
     }
   }
 
-  return <main className="auth-page"><section className="auth-panel" style={{ margin: "auto" }}>
+  return <main className="auth-page auth-page--solo"><section className="auth-panel auth-panel--solo">
     <div className="auth-card">
-      <div className="brand" style={{ color: "var(--ink)", marginBottom: 32 }}><span className="brand-mark">D</span> DevHive</div>
+      <div className="auth-brand"><Brand /></div>
       <h1>Reset your password</h1>
       {sent ? <p className="muted" role="status">Check your email for a recovery link. Open it in this browser, then choose a new DevHive password.</p> : <>
         <p className="muted">Enter the email address for your DevHive account.</p>

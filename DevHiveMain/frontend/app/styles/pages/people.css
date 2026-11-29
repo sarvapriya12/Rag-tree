@@ -1,0 +1,66 @@
+/* People page: the people list and waiting invitations, and the drawer's Add someone, Roles and Audit log.
+   Breakpoints: 760px (phone) only. */
+
+/* The list */
+.people-page { display: grid; gap: var(--space-5); max-width: 860px; }
+.people-page > p { margin: 0; }
+.people-page__heading { margin-bottom: var(--space-3); }
+.people-page__heading .count-badge { margin-left: var(--space-2); vertical-align: 2px; }
+.people { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.person { padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line); }
+.person:first-child { border-top: 0; }
+.person__main { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.person__who { min-width: 0; flex: 1 1 180px; line-height: 1.35; }
+.person__who strong, .person__who small { display: block; overflow-wrap: anywhere; }
+.person__who small { color: var(--muted); font-size: var(--fs-sm); }
+.person__role { display: flex; align-items: center; gap: var(--space-2); color: var(--ink-2); font-size: var(--fs-body); }
+.person__access { display: flex; align-items: center; flex-wrap: wrap; gap: 0 var(--space-3); margin: var(--space-1) 0 0 calc(28px + var(--space-3)); color: var(--muted); font-size: var(--fs-sm); }
+.person__editor { display: grid; gap: var(--space-3); margin: var(--space-3) 0 0 calc(28px + var(--space-3)); }
+.person .confirm { margin-left: calc(28px + var(--space-3)); }
+.person .confirm--note { border-color: var(--control-line); background: var(--sunken); }
+.person__problem { margin: var(--space-2) 0 0 calc(28px + var(--space-3)); }
+.person--pending { background: var(--sunken); }
+/* Remove sits on every row: quiet until pointed at. The red is kept for the question that follows. */
+.person__main .text-button.danger { color: var(--ink-2); }
+.person__main .text-button.danger:hover { color: var(--danger-ink); }
+
+/* A `?panel=` link scrolls its heading to the top of the drawer: leave room for the focus ring */
+[data-page="people"] .drawer__section > h2 { scroll-margin-top: var(--space-3); }
+
+/* Add someone */
+.repo-picker { display: grid; gap: var(--space-2); margin: 0; padding: 0; border: 0; }
+.repo-picker legend { margin-bottom: var(--space-1); padding: 0; font-size: var(--fs-sm); font-weight: 600; }
+.checkbox-grid { display: grid; grid-template-columns: 1fr; gap: var(--space-1); padding: var(--space-1) 0; }
+.check-line { display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-sm); color: var(--ink-2); font-size: var(--fs-sm); font-weight: 400; overflow-wrap: anywhere; }
+.lookup { display: flex; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--sunken); }
+.lookup small { display: block; color: var(--muted); font-size: var(--fs-sm); line-height: 1.45; }
+.lookup--note { border-color: var(--accent); background: var(--accent-soft); }
+.lookup--note small { color: var(--ink); margin: var(--space-1) 0 var(--space-2); }
+.suggestions { padding-top: var(--space-4); border-top: 1px solid var(--line); }
+.suggestions h3 { margin: 0 0 var(--space-2); font-size: var(--fs-sm); color: var(--muted); }
+.suggestions__list { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+
+/* Roles: one row per role, its permissions in words */
+.roles { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.roles__row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid var(--line); }
+.roles__row:last-child { border-bottom: 0; }
+.roles__row > div { flex: 1; min-width: 0; }
+.roles__row .text-button { flex: none; }
+.roles__row strong, .roles__row small { display: block; }
+.roles__row small { margin-top: 2px; color: var(--muted); font-size: var(--fs-sm); line-height: 1.45; }
+.roles__form h3 { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); }
+.roles__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+
+/* Audit log: one sentence and a time per row */
+.audit { display: grid; gap: var(--space-3); }
+.audit__list { display: grid; margin: 0; padding: 0; list-style: none; }
+.audit__row { padding: var(--space-2) 0; border-bottom: 1px solid var(--line); }
+.audit__row:last-child { border-bottom: 0; }
+.audit__row p { margin: 0; overflow-wrap: anywhere; font-size: var(--fs-body); line-height: 1.45; }
+.audit__row time { display: block; color: var(--muted); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.audit__denied { color: var(--danger); font-weight: 600; }
+.audit > .button { justify-self: start; }
+
+@media (max-width: 760px) {
+  .person__access, .person__editor, .person__problem, .person .confirm { margin-left: 0; }
+}

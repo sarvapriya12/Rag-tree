@@ -1,70 +1,197 @@
-# DevHive architecture
+# DevHive backend architecture
+
+This is the reference for people changing the backend. For the flows step by step, with diagrams and a "where do I look when" table, read [../docs/WORKFLOW.md](../docs/WORKFLOW.md). Setup and settings are in [README.md](README.md).
 
 ```mermaid
 flowchart LR
-  Browser --> Next[Next.js UI and authenticated API proxy]
-  Next --> Prisma[(Prisma browser sessions)]
-  Next --> FastAPI[FastAPI application]
-  FastAPI --> SQL[(SQLite or Supabase Postgres)]
-  FastAPI --> Turbo[TurboVec in-process retrieval]
-  FastAPI --> GitHub[GitHub REST API]
-  FastAPI --> Groq[Groq explanation API with the caller's key]
-  Browser --> Auth[Supabase Auth when configured]
-  FastAPI --> Auth
+  Browser --> Next["Next.js: pages and the /api/backend proxy"]
+  Next --> API["FastAPI application (one worker)"]
+  API --> SQL[("SQLite or Postgres")]
+  API --> GitHub["GitHub REST API, reads only"]
+  API --> Remote["Groq and Gemini"]
+  API --> Local["Ollama on this machine (optional)"]
+  Browser -.-> Auth["Supabase Auth (optional)"]
+  API -.-> Auth
 ```
 
-The Next.js proxy keeps the FastAPI bearer token off the browser. Prisma stores browser sessions only. FastAPI owns users, project membership, permissions, repositories, GitHub imports, memory, and audit records. Repository source content remains on GitHub; DevHive keeps bounded indexed text and commit context in its own SQL database. TurboVec is an accelerator rebuilt from those durable rows as needed. For Supabase Postgres, DevHive uses a private `devhive` schema.
+The Next proxy keeps the backend token away from the browser. The backend owns users, workspaces, permissions, repositories, the index, notes and the audit log. Repository source stays on GitHub. DevHive keeps a bounded copy of the indexed text and the commit context in its own SQL database. Search runs in the backend process over rows read from that database. There is no vector database.
 
-## Module map
+The code and the API still say `Project` and `/projects/...` where the pages say workspace.
 
-| Path | Job |
-| --- | --- |
-| `app/main.py`, `app/config.py`, `app/database.py` | Application bootstrap, settings, database sessions. |
-| `app/models.py` | SQL tables for identities, projects, roles, linked repositories, commit records, file chunks, import links, review notes, TCC, and audit. |
-| `app/security.py`, `app/deps.py`, `app/supabase_auth.py` | Password and session security, encrypted GitHub tokens, verified Supabase identity and invitations. |
-| `app/permissions.py` | Project membership and owner control, role bits, slash-nested branch write overrides, audit logging. |
-| `app/github.py` | Bounded GitHub reads, branch creation, and pull request actions. |
-| `app/indexing.py`, `app/file_graph.py` | Branch-head file snapshot indexing and local import resolution. |
-| `app/syncing.py`, `app/scheduler.py` | Shared ingestion and Sunday automatic refresh with a database lease. |
-| `app/rag.py` | 384-dimensional embeddings, TurboVec filtering, retrieval and cited extractive answers. |
-| `app/llm.py` | Optional personal Groq explanation over bounded, permission-checked evidence. |
-| `app/routes/projects.py`, `app/routes/repositories.py`, `app/routes/memory.py` | Project administration, GitHub workflows, chat and TCC endpoints. |
-| `tests/` | Workflow, authorization, invitation and retrieval tests with a fake GitHub client. |
+## One process
 
-## Authorization
+The backend must run as one uvicorn worker. These things live in process memory:
 
-Project membership grants read access to every linked repository, branch, history entry and memory record. Outsiders receive 404 for project and repository resources. Only the immutable project owner may change roles, memberships, invitations and branch rules. A role grants actions including `create_repository`, `create_branch`, `push`, `merge`, `write_tcc` and `view_audit`. Every member can sync memory; sync is a read/index action. The most specific matching branch override controls write bits. A literal branch path also covers slash-nested children until a more specific rule overrides it. Per-repository grants are no longer part of authorization.
+- the one-sync-per-branch slot (`sync_jobs`),
+- provider rate-limit buckets (`providers`),
+- the per-repository search feature cache (`rag`),
+- the local-model health cache (`local_models`),
+- the explain-run worker threads (`explain_worker.WorkerPool`). The runs they work on are not in memory: see "Explain runs" below.
 
-Creating a branch, opening a pull request, and merging through DevHive check the relevant source or target branch bits and use the acting developer's encrypted GitHub OAuth token. DevHive's file browser is read only; the file write API has been removed. Review notes are separate DevHive records: project members may add thoughts, while the note author or project owner may revise one. DevHive cannot stop a person from pushing through `git` or GitHub's own UI. The repository owner must configure GitHub branch rulesets and GitHub write access for enforcement outside DevHive.
+The database holds the weekly-sync lease (`weekly_sync_runs`), the sync status rows, the explain runs with their lease, and everything else that must survive a restart. Running several workers would break the slot and the buckets, and each process would spend a provider's per-minute budget on its own, so explain runs would meet extra 429 answers. A run's lease still keeps it on one process. Moving the slot and the buckets to the database or Redis is future work.
 
-Repositories added through a GitHub URL are marked in `read_only_repositories`. Public links may use anonymous GitHub reads when no connected account is available; private links require the linking account's existing GitHub read access. The URL is parsed as an identifier, never used as a network destination. DevHive enforces view-only behavior at every GitHub write endpoint and hides those actions in the UI. Project membership still gates visibility. Anonymous sync limits commits and files to preserve GitHub's lower unauthenticated rate limit.
+## Modules
 
-## Memory pipeline
+All paths are under `app/`. [WORKFLOW.md](../docs/WORKFLOW.md) section 7 has the same list as a table with the frontend.
 
-1. A member selects a branch and calls `POST /repositories/{id}/sync`. DevHive imports the commit history (up to 500 commits, details fetched in parallel) with author, date, changed files and a bounded patch summary, then downloads the branch head as one tarball and indexes up to `DEVHIVE_MAX_INDEX_FILES` text files (default 400, 200 KB each), skipping vendored folders. `app/chunking.py` splits files along function and class boundaries into chunks that record their exact line range and symbol. Embeddings are generated in batches, and unchanged chunks reuse their stored embedding. The response reports partial indexing only when the tree is truncated or a file was too large.
-2. Commit and TCC records are immutable history; file chunks represent the latest synchronized head for each branch. Branch and commit SHA are stored on every citation. SQL persists embeddings and a per-branch embedding profile. When the configured model or indexing profile changes, the next sync re-embeds commit/TCC records and rebuilds code chunks even if the GitHub head is unchanged. Retrieval excludes branches with a stale profile.
-3. At query time, membership is checked again. Chat with a branch selects that branch's records; search without one spans accessible, current-profile branches. Retrieval (`app/rag.py`) is hybrid: dense similarity and Okapi BM25 over identifier-aware tokens are fused with reciprocal-rank fusion, then exact symbol and file-name matches are boosted and comment-only chunks and bare headers are demoted. Permission filtering happens before ranking. Embeddings and token counts are cached per repository version; TurboVec is used for dense candidates only on very large corpora. Without an embedding model, BM25 plus a lexical hashing vector is used.
-4. Chat always searches code and history together. It returns up to five code locations from the index (file, symbol, exact lines, GitHub link at the synced commit, commit history with authors and dates, merged contributors, thoughts, include/import links) plus a contributor summary for history questions, so a question makes no GitHub request. If a Groq key is available (a personal key, otherwise the workspace key `DEVHIVE_GROQ_API_KEY`), `app/llm.py` sends bounded, secret-filtered evidence under a shared per-minute token budget and returns a cited Markdown explanation; otherwise a structured extractive summary is returned. When GitHub is unreachable, the branch list, tree and file preview fall back to the last synced snapshot. File review uses a branch -> folder -> file scope: C/C++ `#include`, Objective-C `#import`, Python and JavaScript/TypeScript imports become directed file links, and file questions start with the selected file and its linked files.
-5. Static import parsing is best effort and reverse links exist only for indexed source files. After GitHub changes, sync again to refresh the graph. Answers can still be mistaken, so the displayed code, line numbers and citations remain the verification source.
+| Group | Modules |
+|---|---|
+| Start-up and settings | `main.py` builds the app, creates tables, adds missing columns, copies legacy keys, starts the warm-up, weekly and explain-worker threads, serves `/health`. `config.py` reads every setting. `database.py`, `models.py`, `schemas.py`, `deps.py`. `logs.py`, `health.py`. |
+| Security | `security.py` (password hashing, session tokens, encryption of stored keys and tokens). `supabase_auth.py` (checks a Supabase token). `permissions.py` (roles, permission bits, repository limits, guards, audit `log`). |
+| GitHub and sync | `github.py` (reads, sign-in code exchange, revoke). `scheduler.py` (weekly run, lease, retry, retention loop). `sync_jobs.py` (one sync per branch, status, coverage). `syncing.py` (commits). `indexing.py` (file selection, chunk storage). `chunking.py`, `file_graph.py`, `summaries.py`. |
+| Search | `rag.py` (embeddings, BM25, `hybrid_rank`), `scope.py`, `retrieval.py` (depth profiles, windows, budgets), `query.py`, `expand.py`, `rerank.py`, `intent_model.py`. |
+| Answers | `answers.py` (no-AI answers), `answer_cache.py`, `llm.py` (prompt, call, citation check), `router.py`, `providers.py`, `local_models.py`, `usage.py`. |
+| Explain runs | `explain_runs.py` (the engine: plans a run, builds each step, parses and checks the replies, writes the answer; no threads, never sleeps). `explain_worker.py` (the threads: claim with a lease, heartbeat, resume, retry, circuit breaker, save each step). |
+| Housekeeping | `retention.py` (deletes old rows), `health.py` (the `/health` report and warm-up). |
 
-## Activity and limits
+## Routes
 
-Personal Groq credentials are stored encrypted in a user-keyed table. Chat loads only the signed-in user's key after project and branch access checks. The provider destination is fixed HTTPS, receives bounded evidence and the question, and gets no write tools. Obvious secret paths and values are withheld from provider context, but this filter cannot recognize every possible secret in source code. Users choose whether to enable the external provider for their own account.
+Each file in `app/routes/` is one router, mounted in `main.create_app`. Interactive documentation is at `/docs` while the backend runs.
 
-The activity panel combines GitHub's recent push, branch and pull request events with live commit history. The contributor summary groups the latest 100 branch commits by GitHub author; commit inspection shows changed files and bounded patches. GitHub's Events API can be delayed and does not provide a permanent activity archive. Existing imported commits remain searchable after later GitHub activity.
+| File | Routes |
+|---|---|
+| `auth.py` | `/auth/register`, `/login`, `/logout`, `/me`, `/password/reset`, `/supabase`, `/supabase/link`, `/providers`, `/github/signin`, `/github/connect`, `/github/repositories`, `/connections` (and `DELETE /connections/github`, `/connections/google`), `/ai` (provider state), `/llm/{provider}` (get, put, delete a personal key) |
+| `projects.py` | `/permissions`, `/projects` (create, list), `/projects/{id}` (get, rename), `/overview`, `/ai`, `/ai-policy`, `/roles`, `/branch-overrides`, `/audit` |
+| `people.py` | `/projects/{id}/people` (list, add), `/people/lookup`, `/people/suggestions`, `/people/{user_id}` (change, remove), `/invites/{invite_id}` (cancel) |
+| `repositories.py` | `/projects/{id}/repositories` (list, link), `/repositories/from-url`, `/repositories/{id}` (get, unlink), `/access`, `/branches`, `/pulls` (open pull requests, read only), `/history/{sha}`, `/file`, `/scope-tree`, `/commits`, `/sync`, `/sync-status` |
+| `memory.py` | `/repositories/{id}/chat` (Brief to Detailed; Deepest answers 422 and points to explain runs), `/file-review` and its notes, `/tcc`, `/guide` |
+| `explain.py` | `/repositories/{id}/explain-runs` (start, list), `/explain-runs/estimate`, `/explain-runs/{run_id}` (get with `after_rev`, delete), `/explain-runs/{run_id}/cancel`, `/explain-runs/{run_id}/resume` |
+| `questions.py` | `/repositories/{id}/questions`, `/questions/{id}/rating`, `DELETE /questions/{id}` |
+| `history.py` | `/repositories/{id}/feed`, `/notes`, `/freshness` |
 
-GitHub tokens are encrypted at rest and omitted from responses. FastAPI validates GitHub owner, branch and path inputs; file preview is capped at 100 KB. The Next.js proxy holds an HTTP-only browser session and blocks cross-origin mutations. Supabase Auth is optional; its secret key belongs only on the backend. The FastAPI process checks each minute for the Sunday 02:00 India-time refresh. It uses a database lease to avoid duplicate weekly runs across workers and refreshes each repository's default branch plus branches with prior snapshots. Manual sync remains available. The scheduler needs a running backend on Sunday; there is no catch-up on Monday and no webhook worker. A production multi-instance deployment needs database migrations and a shared retrieval/index plan; current SQL startup uses `create_all` and TurboVec is process-local.
+The proxy lets `GET`, `POST`, `PUT`, `PATCH` and `DELETE` through. A 403 from a permission check is turned into a plain sentence by one handler in `main.py` (`plain_refusal`). The audit log still stores the permission name.
 
+## Data model
 
-## Scope, depth and retrieval windows
+The database has 40 tables in `models.py`. `create_all` makes them. `main.add_missing_columns` adds columns that came later, because `create_all` never alters an existing table. There is no migration tool. A new column on an old table must be added to `add_missing_columns` too.
 
-**The scope decides where knowledge comes from; the depth decides how much of it is read.** A question is answered from the folders and files selected in the Ask view's scope tree and everything under them, or from the whole repository when nothing is selected (`scope` on `POST /repositories/{id}/chat`). Every depth (`low`, `medium`, `high`, `very_high`) covers every folder in that scope; depth never changes which folders are read, only the quality: sections per folder, window size, code sent per folder, history detail and answer length (`DEPTH_PROFILES` in `app/retrieval.py`).
+| Group | Tables |
+|---|---|
+| Identity | `users`, `session_tokens`, `external_identities`, `github_profiles`, `password_reset_uses`, `llm_credentials`, `user_llm_credentials` (old, Groq only) |
+| Workspace | `projects`, `roles`, `memberships`, `member_repo_access`, `invitations`, `github_invites`, `branch_overrides`, `workspace_settings`, `llm_usage` |
+| Repositories | `repositories`, `read_only_repositories` |
+| Per repository and branch | `commit_records`, `tcc_records`, `memory_chunks`, `file_chunks`, `symbols`, `file_meta`, `folder_summaries`, `repo_guides`, `file_dependencies`, `file_review_notes`, `branch_snapshots`, `branch_graph_states`, `branch_embedding_states`, `branch_sync_status`, `answer_cache`, `question_log` |
+| Explain runs | `explain_runs`, `explain_parts`, `explain_run_files`, `file_explanations` |
+| Operations | `audit_events`, `weekly_sync_runs` |
 
-- **Folders.** A folder is the first level below the selection (`scope.group_key`): the top-level folders when nothing is selected, the subfolders of a selected folder, `(root)` for top-level files. Scope is applied in SQL (`app/scope.py`, LIKE wildcards escaped) to code chunks and, through the changed-file lists of imported commits, to history and thoughts.
-- **Coverage.** Every folder gets a digest line (files, sections, key functions, the README's opening; `folder_digests`), always sent first, so no folder is ever cut off a prompt. Overview questions (`is_broad`: "each", "all", "chapters", "structure"..., several folders selected, or Very high) give every folder code excerpts, topping up folders that ranking missed with their README and the openings of further files. Pointed questions give code only to folders within 35% of the best match and keep the others as digest lines. If the model still skips a folder in an overview, `llm._ensure_coverage` appends it from its digest.
-- **Small-to-big.** Chunks are small (about 25 lines, `app/chunking.py`) so they rank precisely. The whole scope is ranked (hybrid dense + BM25); each folder's best chunks become seeds (`select_per_folder`; at least `per_folder`, more when few folders take part), grown into windows with their neighbouring chunks (`expand_windows`). Near-identical copies of a file in different folders are collapsed.
-- **Budget.** `budget_windows` shares the evidence budget between folders: each gets at least one minimal excerpt; the rest follows relevance strongly for pointed questions and mildly for overviews; inside a folder the share is split over as many sections as stay useful. `resolve_profile` clamps every budget to `DEVHIVE_GROQ_TPM`, and the depth's answer guidance carries a per-folder word budget sized to the output allowance (`_depth_note`), so long multi-folder answers are not cut off. On the 10 folders of MasteringOpenCV/code at 7000 TPM this is about 200 / 450 / 580 / 990 characters of code per folder at Low / Medium / High / Very high.
-- **Very high** runs as a background job (`POST /repositories/{id}/chat/jobs`, polled with `GET`, cancelled with `DELETE`; `app/chat_jobs.py`, in memory, single process): evidence is grouped by folder, each group is summarised in its own model call, then one call writes the answer from the notes. Source labels stay global across calls so citations resolve. On the free Groq tier this takes about two minutes.
-- `GET /repositories/{id}/scope-tree` lists the indexed files with section counts: exactly what a question can be scoped to. Each answer returns `retrieval` stats (`folders_in_scope`, `folders_covered`, `folders_with_code`, `avg_excerpt_chars`, ...) and the digests as `outline`.
+Branch is a text column. There is no branches table. Deleting a repository deletes everything stored for it, because the child tables cascade. Personal AI keys and GitHub tokens are encrypted with a key derived from `DEVHIVE_SECRET`. Changing that secret makes stored keys unreadable, and the router then skips them.
 
-Changing chunking or the embedding profile bumps `embedding_profile` (currently `semantic-v5`), so the next sync rebuilds the index. `scripts/eval_repo.py --depth low,medium,high,very_high` checks pointed, overview and scoped questions against MasteringOpenCV/code (`--skip-sync` reuses the eval index without calling GitHub).
+`user_llm_credentials` is the old Groq-only key table. It is no longer read. `main.copy_legacy_keys` copies its rows into `llm_credentials` once at start. Back up `devhive.db` before the first start after upgrading.
+
+## Permission model
+
+Every request passes these checks in order:
+
+1. **Signed in.** A missing or expired token gives 401.
+2. **Member.** Only the workspace owner or a member sees a workspace. Anyone else gets 404, the same as for a workspace that does not exist.
+3. **Repository limit.** A member may be limited to some repositories (`memberships.repo_limited`, `member_repo_access`). A repository outside the limit answers 404. The owner is never limited.
+4. **Role and branch.** `permissions.effective_bits` gives the owner every permission, and anyone else the role's bits plus the read set, adjusted by the best matching branch rule. A missing bit gives 403, and the refusal is written to the audit log.
+
+Details:
+
+- **Owner.** The creator of a workspace is its owner. The owner is above all roles and cannot be changed. Only the owner can rename the workspace, create or edit roles and branch rules, and change the AI policy.
+- **Roles.** A workspace starts with Viewer, Member and Admin. Older workspaces keep the role names they had. A role is a set of permission bits.
+- **Read set.** Every role can read, ask and sync: `view_project`, `view_repository`, `view_memory`, `sync_repository`. These cannot be taken away. A Viewer can therefore press Sync.
+- **Grantable bits.** `create_repository` (link and unlink repositories), `write_tcc` (write notes), `view_audit` (read the audit log) and `manage_members` (add, change and remove people). `manage_members` lets a person do these things for others without being the owner. Admin holds it by default.
+- **Old Git bits.** `push`, `merge` and `create_branch` still exist. Roles that already hold them still load, and the branch-rule engine still honours them. `GET /permissions` no longer offers them, because DevHive does not write to GitHub. They have no effect on GitHub. Editing such a role in the UI drops them.
+- **Branch rules.** `branch_overrides` allow or deny bits for a role on branches that match a pattern. The most specific pattern wins, and a literal path also covers slash-nested children. By default Viewers cannot write notes on any branch.
+- **Guards on people.** `require_can_give` stops anyone handing out a role with permissions they lack. `require_can_change` stops anyone changing the owner, or someone with more access than themselves. `require_scope_within` stops a repository-limited person granting repositories they cannot see. Nobody can change their own repository access.
+- **Public-address links.** A repository linked by GitHub address is marked in `read_only_repositories`. Public ones can be read without a GitHub account. Private ones need the linking person's own access. The address is parsed as an identifier and never used as a network destination.
+- **Audit.** `audit_events` records refused actions, security events (sign-in, failed sign-in, password reset, key save and delete, connecting and disconnecting accounts), and changes to people, roles, rules, repositories, the AI policy and notes. Allowed reads are not recorded. `GET /projects/{id}/audit` pages newest first with `before` and `before_id`.
+
+## Retrieval
+
+**Scope decides where knowledge comes from. Depth decides how much of it is read and how good the answer is.** A question is answered from the folders and files in its scope, or from the whole branch when the scope is empty. Every depth covers every folder in the scope.
+
+- **Chunks and index version.** Files are cut into chunks of about 25 lines, starting at a definition where possible. The embedding profile is `semantic-v6:<model>` with an embedding model, or `lexical-v6` without one. A branch built with another profile is ignored by search until it is synced again.
+- **Ranking.** `rag.hybrid_rank` scores every in-scope chunk by cosine similarity and by BM25 over identifier-aware words, merges the ranks (reciprocal rank fusion) and adjusts for symbol and file-name matches. The optional reranker re-scores the top hits. Permission filtering and scope are applied before ranking.
+- **Windows and budgets.** `retrieval.py` picks the best chunks per folder, grows them into windows, drops weak ones for a pointed question and cuts to the depth's budget. Every folder gets a digest line, so none is left out. `resolve_profile` lowers the budget when the first provider cannot carry it per minute.
+- **Depth profiles** (`retrieval.DEPTH_PROFILES`): Brief (`low`), Balanced (`medium`), Detailed (`high`), Deepest (`very_high`). Deepest is not answered by the search path. It is a durable explain run that reads whole files (next section). `very_high` stays in `DEPTH_PROFILES` only as a ranking profile, and `POST /chat` with it answers 422.
+- **Focus.** `retrieval.is_broad` is true for a scope of two or more entries, or for an overview-wording question, at every depth. Deepest no longer counts as broad, so a pointed Deepest question stays pointed.
+- **Saved answers.** `answer_cache` keys a model answer on repository, branch, commit, embedding profile, scope, depth, wording, the asker's rights and the query-expansion and reranker settings. Only answers with status `ok` are saved.
+- **No-AI answers.** Show and history questions at Brief and Balanced are answered from the index alone. The optional intent head can only send such a question back to the model.
+- **Partial index.** Every sync records how many files were eligible and how many were indexed, and why it is partial. Answers and pages say so.
+
+## Explain runs
+
+Deepest on the Ask page and "Explain this code" on the Guide page are one engine with two entry points. A run reads whole files, writes a note on each, and builds the answer from the notes. It is saved step by step in the database, so a restart, a reload or leaving the page does not lose it.
+
+| Mode | Started from | Reads | Result |
+|---|---|---|---|
+| `question` | Ask at Deepest | The files related to the question: search matches (`seed`), the files they import and that import them (`neighbour`), and files the person named. At most `DEVHIVE_EXPLAIN_QUESTION_FILES` (default 40, at most 150) | An answer in the usual shape: a direct answer, how it works, where, and related files |
+| `walkthrough` | Guide, whole repository or one folder | Every indexed file in scope, folders in the guide's reading order first, at most `DEVHIVE_EXPLAIN_MAX_FILES` (default 300) | A walkthrough: what this is, how it fits together, folder by folder, where to start reading |
+
+**Tables** (`models.py`). `create_all` makes all four; no column needed `add_missing_columns`.
+
+| Table | One row per | Holds |
+|---|---|---|
+| `explain_runs` | run | Who, repository, branch, `head_sha`, mode, question, scope, `status` and `status_reason`, the frozen overview, estimate and selection, counters, the answer and `result_json`, the lease (`lease_owner`, `lease_until`, `heartbeat_at`), `resumes`, `cancel_requested`, `rev` (raised on every worker commit) |
+| `explain_parts` | model step | `kind` (`files`, `segment` or `reduce`), `level`, the folder, the files in it, `status`, `attempts`, `next_attempt_at`, the text, provider, tokens, time, `error` (a status word, never a reply) |
+| `explain_run_files` | file in a run | Label such as `S3`, folder, `role` (seed, neighbour, scope), the reason, status (pending, done, reused, failed, skipped), `skip_reason`, the note |
+| `file_explanations` | file version | The reuse cache for walkthroughs, keyed by repository, path, `content_hash` and `PROMPT_VERSION` (`x1`). A new prompt version makes old notes unusable |
+
+`explain_parts` and `explain_run_files` cascade from the run, and the run cascades from the repository.
+
+**Engine** (`explain_runs.py`). It starts no thread and never sleeps. Callers pass a `Session` and commit.
+
+1. *Overview first.* `build_overview` joins the guide's overview with the folder summaries in scope (at most 1,800 characters). It is frozen into the run and sent with every step, so a resumed run sends the same context.
+2. *Select.* A question run ranks the scope's chunks as a question does (`hybrid_rank`, `rerank`, `symbol_chunks`, `collapse_duplicates`), scores each file, takes seeds, adds one hop of `file_dependencies` in each direction, and fills the rest by score. A walkthrough takes every indexed file. Files that look like secrets, or are not indexed, are skipped with a reason and never sent.
+3. *Pack.* `pack` fills steps per folder with whole files, sized for the smallest model route available, so a Groq fallback never has to cut a step. A step holds at most 8 files and 40,000 characters. A file too big for one step is split at chunk boundaries and read in order, each part carrying the earlier note.
+4. *Parse.* Each reply is split on `## <path>`. A file the model skipped gets one follow-up call, then is marked `failed`, and its siblings are kept. `check_line_refs` drops references to unknown paths or lines. Output that matches `SECRET_VALUE` is dropped. A reply with no section counts as `empty`.
+5. *Fold.* When all notes fit one call, the final step follows. Otherwise there is one note per folder, then higher levels until one call fits, then the final answer. Citations `[S#]` are checked (`llm.check_citations`), and code appends a "Not covered" list and a coverage line.
+6. *Finish.* `done` with answer status `ok` only when every file was read and the answer is cited. Otherwise `partial` (the concatenated folder notes, if the final step failed). A run that explained no file is `failed`. Only `ok` runs reach `answer_cache` or are handed back by dedupe.
+7. *Estimate.* `estimate_run` makes no model call. It returns steps, calls, tokens and minutes per route (`max(tokens / (tpm * 0.92), calls / rpm)`), the requests left today and the cap left. More than 150 steps, or more than the quota or cap allows, comes back `blocked` with a reason (`too_many_steps`, `daily_quota`, `budget_reached`, `workspace_off`, `not_configured`, `not_synced`).
+8. *Create.* `create_run` checks the policy, hands back the person's identical finished run (`reused`) unless `fresh`, joins an identical walkthrough that is still going (`joined`), refuses a third active run per person (429), plans, and saves. A finished question run is written to the question log with `trace.run_id`.
+
+**Worker** (`explain_worker.py`). `settings.explain_worker` (on by default) starts `DEVHIVE_EXPLAIN_THREADS` daemon threads (default 2) in the `main.py` lifespan. They stop with the app's stop event.
+
+- *Lease.* A thread claims a run with a compare-and-set on `lease_until` (60 seconds), oldest first, questions before walkthroughs (the pattern of `scheduler.claim_week`). Every write checks the lease in the same transaction, so a thread that lost it stops without writing. Steps within a run are sequential.
+- *Heartbeat.* The lease is renewed at every checkpoint, and at least every 15 seconds while a thread sleeps or waits on a model call.
+- *Resume.* A lease that ran out with an owner on it means that process died. The next claimant puts the steps left `running` back to `pending` and counts a resume (`resumes`). After more than 5 resumes the run is `failed` with reason `interrupted`. `GET .../{run_id}` calls `explain_worker.ensure_running`, which restarts dead threads and wakes the idle ones. After a reload a run therefore carries on within about a minute (the lease timeout).
+- *Checks before every step.* A cancel; the owner's rights on the branch (else `failed`, `access_revoked`); the workspace policy (else `paused`, `workspace_off` or `not_configured`); the daily token cap (`paused`, `budget_reached`, continued after midnight UTC); `head_sha` still the branch's commit (else `paused`, `index_changed`, and resume with `replan`); requests left on some route (else `waiting`, `daily_quota`).
+- *Saving.* One short transaction per finished step: the part, its files, the `file_explanations` upsert, the run's counters and `rev`, and the usage record. If the commit meets a locked database (a sync holds the writer), the paid-for text stays in memory and the commit is retried after 5, 15 and 30 seconds.
+- *Patience.* A step that is rate limited, unavailable or empty is retried after about 20, 60 and 120 seconds (give or take 20%), up to `DEVHIVE_EXPLAIN_PART_ATTEMPTS` tries (default 4). Waits are cut into seconds that renew the lease and watch for a cancel. `wait_reason` tells the person why. An empty reply doubles the reasoning headroom and forces effort low. A step that runs out of tries is marked `failed` and the run goes on. Three failed steps in a row put the run in `waiting` for five minutes (the circuit breaker), then it continues by itself.
+- *Logging.* Logger `devhive.explain`: one line per step (`step run=... seq=... kind=... status=... provider=... attempts=... ms=... tokens=...`), a line when a run resumes, pauses, waits or finishes, and `logger.exception` around everything. Code, prompts and keys are never logged.
+- *Retention.* Thread 0 runs `retention.purge` at start and every 24 hours, so the purge no longer depends on the weekly sync.
+
+**Routes** (`routes/explain.py`). Every route runs the same checks as a question: `repository_for` (404), `valid_branch` (422), `view_repository` and `view_memory` on the branch (403), `normalize_scope` (422). A question run is visible to its author only. A walkthrough is readable by anyone who may read the branch. Cancel, resume and delete need the run's author or the workspace owner, and write audit rows. `RunRefused` is answered by `main.py` as `{detail, reason}` with its own status (409, or 429 for too many runs). The page polls `GET .../{run_id}?after_rev=N` and gets only the steps and files that changed since revision N.
+
+**Statuses.** A run is `queued`, `planning`, `running`, `synthesizing`, `waiting`, `paused`, `done`, `partial`, `failed` or `cancelled`. `waiting` means time will fix it (`rate_limited`, `daily_quota`). `paused` means a person must act, or midnight must come (`workspace_off`, `not_configured`, `budget_reached`, `index_changed`).
+
+## The provider router
+
+`router.Plan` decides which provider does which job and with whose key.
+
+- **Providers** (`providers.py`): Groq, Gemini and Ollama. Each has a rate-limit bucket. A personal key comes before the workspace key. Ollama needs no key and gets no `Authorization` header.
+- **Jobs and order.** Brief and Balanced answers try Groq then Gemini. Detailed answers, and the steps of an explain run (jobs `map` and `reduce`), try Gemini then Groq. A job named in `DEVHIVE_LOCAL_TASKS` tries Ollama first when `local_models.is_ready` says the host is configured, allowed, reachable and has the model. The remote routes always follow, so a stopped Ollama costs a skipped route.
+- **Local jobs.** `summarize`, `rewrite`, `map`, `reduce`, `answer_low`, `answer_medium`. Only `summarize` is the recommended first step. The others are unmeasured.
+- **Reasoning headroom and `empty`.** Gemini 2.5 and gpt-oss spend part of the completion limit on hidden reasoning, so a small limit can be used up before any text is written. `providers.call` can add `REASONING_HEADROOM` tokens to the limit by provider and effort (Gemini low 1,100, medium 8,300, high 24,700; Groq 500, 1,500, 3,000; Ollama 0). It is off by default, so existing callers send the same payload. An empty reply, or `finish_reason=length` with no text, is the status `empty`. It keeps the tokens the provider reported, because they were spent, and it is retryable. `providers.day_quota_left` and `Plan.day_quota_left` say how many requests a route may still make today.
+- **Workspace policy.** The owner can switch off outside AI for answers and for summaries (`workspace_settings`). With answers off, only local routes remain. If none can answer, the status is `workspace_off` and the answer is built from the index. Switching answers off deletes that workspace's saved answers. An explain run reads the policy again before every step, so switching answers off pauses a run that is under way (`paused`, `workspace_off`).
+- **Limits.** 20 model calls per person per minute. An optional daily token cap per workspace (`DEVHIVE_WORKSPACE_DAILY_TOKENS`). Local tokens are free and never count toward the cap.
+- **Statuses.** `ok`, `uncited`, `partial`, `not_needed`, `not_configured`, `workspace_off`, `budget_reached`, `rate_limited`, `no_safe_evidence`, `unavailable`. [WORKFLOW.md](../docs/WORKFLOW.md) section 4 explains each.
+
+## Retention
+
+`retention.purge` runs in its first round after start and then every 24 hours, from two places: the weekly scheduler thread and thread 0 of the explain worker. It is idempotent, so running from both is harmless. It deletes:
+
+| Table | Rows deleted |
+|---|---|
+| `session_tokens` | expired |
+| `password_reset_uses` | older than 30 days |
+| `audit_events` | older than 365 days |
+| `question_log` | older than 90 days |
+| `weekly_sync_runs` | older than 180 days |
+| `answer_cache` | older than 14 days, or built for a commit the branch has moved past |
+| `explain_runs` | older than 90 days, or still active (queued to paused) and untouched for 7 days. Their steps and files go with them (cascade) |
+| `file_explanations` | unused for 120 days, or older than 14 days with no `file_meta` row holding that content hash |
+
+The weekly thread starts only when `DEVHIVE_WEEKLY_SYNC_ENABLED` is on, and the explain worker only when `DEVHIVE_EXPLAIN_WORKER` is on. Both are on by default. With both off, nothing is purged. The first purge on an old database may delete a large backlog in one pass.
+
+## Security notes
+
+- Provider keys and GitHub tokens are encrypted at rest and never returned by any route.
+- Secret-looking paths and text are left out of what is sent to a model (`llm.is_safe`). The filter is best effort and cannot catch every secret in source text.
+- The Next proxy checks that writes come from this site and caps the body at 50 KB. The Next app sends security headers, including `X-Frame-Options: DENY`.
+- Settings hide secret fields from `repr`, so a log line cannot print them.
+- GitHub is read only. The only other calls are the sign-in code exchange and the revoke of DevHive's own grant when a person disconnects GitHub.
+- A sign-in with a verified GitHub or Google identity that matches an unproven password account secures that account: the old password and planted links are removed. The sign-in response says so (`account_secured`).

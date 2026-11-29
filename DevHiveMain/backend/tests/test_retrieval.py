@@ -7,7 +7,7 @@ from app.models import FileChunk
 from app.rag import _Feature, _vector_id, bm25_scores, query_terms, tokenize
 from app.retrieval import (DEPTH_PROFILES, EVIDENCE_FLOOR, EXTRAS_CHARS, HEADER_CHARS, PROMPT_OVERHEAD_TOKENS,
                            TPM_SAFETY, CHARS_PER_TOKEN, budget_windows, chunks_by_path, collapse_duplicates,
-                           expand_windows, folder_digests, is_broad, resolve_profile, select_per_folder)
+                           expand_windows, folder_digests, is_broad, rebuild_lines, resolve_profile, select_per_folder)
 from app.scope import covers, group_key, normalize_scope, scope_clause
 
 
@@ -285,8 +285,9 @@ class BudgetTest(unittest.TestCase):
         for depth in ("low", "medium", "high", "very_high"):
             _, _, code = self.per_folder_code(depth)
             averages.append(sum(code.values()) / len(code))
-        self.assertEqual(averages, sorted(averages))
-        self.assertEqual(len(set(averages)), 4, averages)
+        # Deepest is no longer split into model calls: it keeps High's one-call budget and spends it on more, shorter sections.
+        self.assertEqual(averages[:3], sorted(averages[:3]))
+        self.assertEqual(len(set(averages[:3])), 3, averages)
 
     def test_deeper_levels_send_more_sections_when_the_budget_allows(self):
         _, low, _ = self.per_folder_code("low", folders=3)
@@ -317,11 +318,31 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual([w["group"] for w in kept], sorted({w["group"] for w in kept},
                          key=lambda g: int(g[7:])))  # most relevant first
 
+class RebuildLinesTest(unittest.TestCase):
+    def test_overlapping_chunks_give_each_line_once(self):
+        first = file_chunk(1, "a.py", 1, 5)
+        second = file_chunk(2, "a.py", 4, 8, segment=1)  # overlaps lines 4-5 of the first
+        start, end, lines = rebuild_lines([first, second])
+        self.assertEqual((start, end), (1, 8))
+        self.assertEqual([lines[n] for n in range(1, 9)], [f"line {n}" for n in range(1, 9)])
+
+    def test_the_header_line_is_not_code_and_a_missing_line_is_absent(self):
+        gap = [file_chunk(1, "a.py", 1, 3), file_chunk(2, "a.py", 6, 7, segment=1)]
+        _, _, lines = rebuild_lines(gap)
+        self.assertNotIn("a.py", lines.values())
+        self.assertNotIn(4, lines)
+        windows = expand_windows([gap[0]], {"a.py": gap}, {}, 25, [])  # expand_windows uses the same lines
+        self.assertEqual(windows[0]["code"], "line 1\nline 2\nline 3\nline 6\nline 7")
+
+
 class BroadTest(unittest.TestCase):
     def test_broad_questions(self):
         self.assertTrue(is_broad("What does each chapter do?", [], "low"))
         self.assertTrue(is_broad("Where is the parser?", ["a", "b"], "low"))
-        self.assertTrue(is_broad("Where is the parser?", [], "very_high"))
+        self.assertFalse(is_broad("Where is the parser?", [], "very_high"))  # the depth no longer decides
+        self.assertFalse(is_broad("where is drawBoxes", [], "very_high"))
+        self.assertTrue(is_broad("What does each chapter do?", [], "very_high"))
+        self.assertTrue(is_broad("anything", ["a", "b"], "very_high"))
         self.assertFalse(is_broad("Where is adjustBundle implemented?", [], "medium"))
 
 
@@ -331,9 +352,7 @@ class ProfileBudgetTest(unittest.TestCase):
             for depth in DEPTH_PROFILES:
                 profile = resolve_profile(depth, tpm)
                 usable = tpm * TPM_SAFETY
-                pairs = [(profile["map_chars"], profile["completion_tokens"]),
-                         (profile["reduce_chars"], profile["reduce_tokens"])] if profile["map_reduce"] else \
-                        [(profile["evidence_chars"], profile["completion_tokens"])]
+                pairs = [(profile["evidence_chars"], profile["completion_tokens"])]
                 for chars, completion in pairs:
                     spent = PROMPT_OVERHEAD_TOKENS + chars / CHARS_PER_TOKEN + completion
                     self.assertTrue(spent <= usable or chars == EVIDENCE_FLOOR, (tpm, depth, spent, usable))
@@ -342,7 +361,9 @@ class ProfileBudgetTest(unittest.TestCase):
         sizes = [resolve_profile(depth, 7000)["evidence_chars"] for depth in ("low", "medium", "high")]
         self.assertEqual(sizes, sorted(sizes))
         self.assertLess(sizes[0], sizes[2])
-        self.assertTrue(resolve_profile("very_high", 7000)["map_reduce"])
+        deepest = resolve_profile("very_high", 7000)
+        for gone in ("map_reduce", "map_chars", "reduce_chars", "reduce_tokens", "map_batches"):
+            self.assertNotIn(gone, deepest)  # the in-memory map-reduce is gone: Deepest runs as an explain run
 
 
 if __name__ == "__main__":

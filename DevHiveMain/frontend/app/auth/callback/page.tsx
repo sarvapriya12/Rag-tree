@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Brand from "@/components/common/Brand";
 import { supabaseBrowser } from "@/lib/supabase-browser";
 
 export default function SupabaseCallback() {
@@ -12,7 +13,7 @@ export default function SupabaseCallback() {
     started.current = true;
     async function finish() {
       const client = supabaseBrowser();
-      if (!client) throw new Error("Supabase sign-in is not configured");
+      if (!client) throw new Error("Sign-in is not set up on this server");
       const current = new URL(window.location.href);
       const fragment = new URLSearchParams(window.location.hash.slice(1));
       const authError = current.searchParams.get("error_description") || current.searchParams.get("error") ||
@@ -25,7 +26,7 @@ export default function SupabaseCallback() {
       if (authError) throw new Error(authError);
       const code = current.searchParams.get("code");
       if (!code && !fragment.has("access_token"))
-        throw new Error("No sign-in response was returned. Check the Google and Supabase redirect URLs.");
+        throw new Error("No sign-in response came back. Please try signing in again.");
       if (code) {
         const { error: exchangeError } = await client.auth.exchangeCodeForSession(code);
         if (exchangeError) throw exchangeError;
@@ -37,20 +38,25 @@ export default function SupabaseCallback() {
         if (inviteError) throw inviteError;
       }
       const { data, error: sessionError } = await client.auth.getSession();
-      if (sessionError || !data.session?.access_token) throw new Error("No Supabase session was returned");
+      if (sessionError || !data.session?.access_token) throw new Error("Sign-in did not complete. Please try again.");
       const response = await fetch(link ? "/api/session/supabase/link" : "/api/session/supabase", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ access_token: data.session.access_token }),
       });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || "Supabase sign-in failed");
-      window.location.replace("/");
+      if (!response.ok) throw new Error(result.detail || "Sign-in failed. Please try again.");
+      // A first verified sign-in can secure an account whose email was never confirmed: Account explains it, once.
+      window.location.replace(link ? "/?account=linked" : result.account_secured === true ? "/account?secured=1" : "/");
     }
     finish().catch(problem => setError(problem instanceof Error ? problem.message : "Sign-in failed"));
   }, []);
 
-  return <main className="auth-page"><section className="auth-panel" style={{ margin: "auto" }}>
-    <div className="auth-card"><h1>{error ? "Could not sign in" : "Finishing sign-in…"}</h1>
-      {error && <><p role="alert">{error}</p><a href="/login">Return to sign in</a></>}
+  return <main className="auth-page auth-page--solo"><section className="auth-panel auth-panel--solo">
+    <div className="auth-card">
+      <div className="auth-brand"><Brand /></div>
+      <h1>{error ? "Could not sign in" : "Signing you in…"}</h1>
+      {error
+        ? <><p className="error" role="alert">{error}</p><a className="button button-secondary" href="/login">Return to sign in</a></>
+        : <p className="muted" role="status">One moment while we finish.</p>}
     </div></section></main>;
 }

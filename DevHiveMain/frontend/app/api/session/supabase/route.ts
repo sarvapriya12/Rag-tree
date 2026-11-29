@@ -12,7 +12,8 @@ export async function POST(request: NextRequest) {
     const data = await response.json();
     if (!response.ok) return NextResponse.json(data, { status: response.status });
     await createBrowserSession(data.user.id, data.token, data.expires_at);
-    return NextResponse.json({ user: data.user });
+    // account_secured is true once, after a first verified sign-in secured an account whose email was never confirmed.
+    return NextResponse.json({ user: data.user, account_secured: data.account_secured === true });
   } catch {
     return NextResponse.json({ detail: "Supabase sign-in is unavailable" }, { status: 502 });
   }

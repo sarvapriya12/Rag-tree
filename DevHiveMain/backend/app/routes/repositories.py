@@ -1,28 +1,28 @@
 import json
 import re
-from datetime import datetime, timezone
 from urllib.parse import urlsplit
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..config import Settings
 from ..deps import current_user, get_db, get_settings
 from ..github import GitHubClient
-from ..models import (AuditEvent, BranchEmbeddingState, BranchSnapshot, CommitRecord, FileChunk,
+from ..models import (BranchEmbeddingState, BranchSnapshot, CommitRecord, FileChunk,
                       Project, ReadOnlyRepository, Repository, User)
-from ..permissions import (Permission, effective_bits, log, project_for,
-                           repository_for, require_permission, valid_branch)
-from ..indexing import indexed_file, indexed_tree
-from ..syncing import sync_branch
+from ..permissions import (Permission, effective_bits, log, project_for, repo_limit,
+                           repository_for, require_permission, require_unrestricted, valid_branch)
+from ..indexing import indexed_file
+from ..summaries import schedule_upgrade
+from ..sync_jobs import SyncBusy, coverage_for, run_sync, running_branches, start_background, status_json
+from .. import rag
 from ..rag import embedding_profile
-from ..schemas import BranchCreateIn, CreateGitHubRepositoryIn, PullRequestIn, RepositoryIn, RepositoryUrlIn
+from ..schemas import RepositoryIn, RepositoryUrlIn
 from ..security import decrypt_github_token
-from ..scheduler import next_run
 
 
 router = APIRouter(tags=["Repositories"])
-TREE_LIMIT = 5000  # files returned to the explorer; vendored folders no longer crowd out later folders
 
 
 def client_for(user: User, settings: Settings) -> GitHubClient:
@@ -54,14 +54,6 @@ def client_for_repository(db: Session, repo: Repository, project: Project,
 
 def is_read_only(db: Session, repo_id: str) -> bool:
     return db.get(ReadOnlyRepository, repo_id) is not None
-
-
-def require_writable_repo(db: Session, repo: Repository, project: Project, user: User) -> None:
-    if is_read_only(db, repo.id):
-        log(db, project.id, user.id, "repository.write", repo.id, False,
-            "URL-linked repository is view only", repository_id=repo.id)
-        db.commit()
-        raise HTTPException(403, "Repositories added by URL are view only")
 
 
 def repo_json(repo: Repository, read_only: bool = False) -> dict:
@@ -102,9 +94,10 @@ def register_repo(db: Session, project: Project, user: User, remote: dict,
 @router.get("/projects/{project_id}/repositories")
 def list_repositories(project_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     project = project_for(db, project_id, user)
+    limit = repo_limit(db, project, user)  # people limited to some repositories see only those
     rows = db.execute(select(Repository).where(Repository.project_id == project_id)
                       .order_by(Repository.created_at.desc())).scalars()
-    return [repo_json(r, is_read_only(db, r.id)) for r in rows]
+    return [repo_json(r, is_read_only(db, r.id)) for r in rows if limit is None or r.id in limit]
 
 
 @router.post("/projects/{project_id}/repositories", status_code=201)
@@ -113,6 +106,7 @@ def link_repository(project_id: str, body: RepositoryIn,
                     settings: Settings = Depends(get_settings)):
     project = project_for(db, project_id, user)
     require_permission(db, project, user, Permission.CREATE_REPOSITORY)
+    require_unrestricted(db, project, user)
     remote = client_for(user, settings).repository(body.github_owner, body.github_name)
     return register_repo(db, project, user, remote)
 
@@ -123,6 +117,7 @@ def link_repository_url(project_id: str, body: RepositoryUrlIn,
                         settings: Settings = Depends(get_settings)):
     project = project_for(db, project_id, user)
     require_permission(db, project, user, Permission.CREATE_REPOSITORY)
+    require_unrestricted(db, project, user)
     try:
         parsed = urlsplit(body.url.strip())
     except ValueError as exc:
@@ -146,26 +141,31 @@ def link_repository_url(project_id: str, body: RepositoryUrlIn,
     return register_repo(db, project, user, remote, read_only=True)
 
 
-@router.post("/projects/{project_id}/repositories/new", status_code=201)
-def create_github_repository(project_id: str, body: CreateGitHubRepositoryIn,
-                             db: Session = Depends(get_db), user: User = Depends(current_user),
-                             settings: Settings = Depends(get_settings)):
-    project = project_for(db, project_id, user)
-    require_permission(db, project, user, Permission.CREATE_REPOSITORY)
-    github = client_for(user, settings)
-    created = github.create_repository(body.name, body.description, body.private)
-    remote = github.repository(created["owner"]["login"], created["name"])
-    return register_repo(db, project, user, remote)
-
-
 @router.get("/repositories/{repo_id}")
 def get_repository(repo_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     repo, project = repository_for(db, repo_id, user)
     read_only = is_read_only(db, repo_id)
-    write_actions = {Permission.CREATE_BRANCH, Permission.PUSH, Permission.MERGE, Permission.WRITE_TCC}
+    write_actions = {Permission.CREATE_BRANCH, Permission.PUSH, Permission.MERGE}  # notes are DevHive data, not GitHub writes
     return {**repo_json(repo, read_only), "is_owner": project.owner_id == user.id,
             "permissions": [p.name.lower() for p in Permission if effective_bits(db, project, user) & p
                             and (not read_only or p not in write_actions)]}
+
+
+@router.delete("/repositories/{repo_id}", status_code=204)
+def unlink_repository(repo_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Remove a repository from the workspace with everything DevHive stored for it. GitHub is not touched."""
+    repo, project = repository_for(db, repo_id, user)
+    require_permission(db, project, user, Permission.CREATE_REPOSITORY)
+    require_unrestricted(db, project, user)
+    if running_branches(repo_id):
+        raise HTTPException(409, "A sync of this repository is running. Try again when it finishes.")
+    name = f"{repo.github_owner}/{repo.github_name}"
+    # The database removes every child row (commits, chunks, notes, questions, status) with the repository.
+    db.execute(delete(Repository).where(Repository.id == repo_id))
+    log(db, project.id, user.id, "repository.unlink", name, True)
+    db.commit()
+    # Drop the cached search index of the removed repository.
+    rag.invalidate_index(repo_id)
 
 
 @router.get("/repositories/{repo_id}/access")
@@ -176,7 +176,7 @@ def branch_access(repo_id: str, branch: str, db: Session = Depends(get_db),
         raise HTTPException(422, "Invalid branch")
     bits = effective_bits(db, project, user, branch)
     read_only = is_read_only(db, repo_id)
-    write_actions = {Permission.CREATE_BRANCH, Permission.PUSH, Permission.MERGE, Permission.WRITE_TCC}
+    write_actions = {Permission.CREATE_BRANCH, Permission.PUSH, Permission.MERGE}  # notes are DevHive data, not GitHub writes
     return {p.name.lower(): bool(bits & p) and (not read_only or p not in write_actions)
             for p in Permission}
 
@@ -197,24 +197,6 @@ def branches(repo_id: str, db: Session = Depends(get_db), user: User = Depends(c
             & int(Permission.VIEW_REPOSITORY)]
 
 
-@router.post("/repositories/{repo_id}/branches", status_code=201)
-def create_branch(repo_id: str, body: BranchCreateIn,
-                  db: Session = Depends(get_db), user: User = Depends(current_user),
-                  settings: Settings = Depends(get_settings)):
-    repo, project = repository_for(db, repo_id, user)
-    require_writable_repo(db, repo, project, user)
-    if not valid_branch(body.source) or not valid_branch(body.name):
-        raise HTTPException(422, "Invalid branch")
-    require_permission(db, project, user, Permission.CREATE_BRANCH, body.source, repo_id)
-    require_permission(db, project, user, Permission.CREATE_BRANCH, body.name, repo_id)
-    github = client_for(user, settings)
-    github.create_branch(repo.github_owner, repo.github_name, body.source, body.name)
-    log(db, project.id, user.id, "branch.create", body.name, True,
-        f"from={body.source}", repository_id=repo_id)
-    db.commit()
-    return {"name": body.name, "source": body.source}
-
-
 @router.get("/repositories/{repo_id}/pulls")
 def list_pull_requests(repo_id: str, db: Session = Depends(get_db),
                        user: User = Depends(current_user),
@@ -232,161 +214,8 @@ def list_pull_requests(repo_id: str, db: Session = Depends(get_db),
         result.append({"number": row.get("number"), "title": row.get("title"),
                        "head": head_branch, "base": base_branch,
                        "author": (row.get("user") or {}).get("login") or "unknown",
-                       "url": row.get("html_url"), "created_at": row.get("created_at"),
-                       "can_merge": not is_read_only(db, repo_id) and bool(
-                           effective_bits(db, project, user, base_branch) & Permission.MERGE)})
+                       "url": row.get("html_url"), "created_at": row.get("created_at")})
     return result
-
-
-@router.post("/repositories/{repo_id}/pulls", status_code=201)
-def create_pull_request(repo_id: str, body: PullRequestIn,
-                        db: Session = Depends(get_db), user: User = Depends(current_user),
-                        settings: Settings = Depends(get_settings)):
-    repo, project = repository_for(db, repo_id, user)
-    require_writable_repo(db, repo, project, user)
-    if not valid_branch(body.head) or not valid_branch(body.base) or body.head == body.base:
-        raise HTTPException(422, "Invalid pull request branches")
-    require_permission(db, project, user, Permission.PUSH, body.head, repo_id)
-    row = client_for(user, settings).create_pull_request(repo.github_owner, repo.github_name,
-        body.head, body.base, body.title, body.body)
-    log(db, project.id, user.id, "pull.create", str(row.get("number")), True,
-        f"{body.head} -> {body.base}", repository_id=repo_id)
-    db.commit()
-    return {"number": row.get("number"), "url": row.get("html_url")}
-
-
-@router.put("/repositories/{repo_id}/pulls/{number}/merge")
-def merge_pull_request(repo_id: str, number: int,
-                       db: Session = Depends(get_db), user: User = Depends(current_user),
-                       settings: Settings = Depends(get_settings)):
-    repo, project = repository_for(db, repo_id, user)
-    require_writable_repo(db, repo, project, user)
-    if number < 1:
-        raise HTTPException(422, "Invalid pull request number")
-    github = client_for(user, settings)
-    row = github.pull_request(repo.github_owner, repo.github_name, number)
-    base = (row.get("base") or {}).get("ref")
-    if not base or not valid_branch(base):
-        raise HTTPException(422, "Invalid base branch")
-    require_permission(db, project, user, Permission.MERGE, base, repo_id)
-    result = github.merge_pull_request(repo.github_owner, repo.github_name, number)
-    if not result.get("merged"):
-        raise HTTPException(409, "GitHub did not merge this pull request")
-    log(db, project.id, user.id, "pull.merge", str(number), True,
-        f"base={base};sha={result.get('sha', '')}", repository_id=repo_id)
-    db.commit()
-    return {"merged": True, "sha": result.get("sha"), "base": base}
-
-
-@router.get("/repositories/{repo_id}/activity")
-def github_activity(repo_id: str, branch: str | None = None, actor: str | None = None,
-                    kind: str | None = None, limit: int = Query(default=100, ge=1, le=300),
-                    db: Session = Depends(get_db), user: User = Depends(current_user),
-                    settings: Settings = Depends(get_settings)):
-    repo, project = repository_for(db, repo_id, user)
-    if branch is not None and not valid_branch(branch):
-        raise HTTPException(422, "Invalid branch")
-    if branch is not None:
-        require_permission(db, project, user, Permission.VIEW_REPOSITORY, branch, repo_id)
-    rows = client_for_repository(db, repo, project, user, settings).events(repo.github_owner, repo.github_name)
-    visible = []
-    for event in rows:
-        payload = event.get("payload") or {}
-        event_type = event.get("type")
-        if event_type == "PushEvent":
-            ref = payload.get("ref") or ""
-            if not ref.startswith("refs/heads/"):
-                continue
-            name = ref.removeprefix("refs/heads/")
-            action = "push"
-            detail = f"Pushed {payload.get('size', 0)} commit(s)"
-            sha = payload.get("head")
-        elif event_type in {"CreateEvent", "DeleteEvent"} and payload.get("ref_type") == "branch":
-            name = payload.get("ref") or ""
-            action = "branch_created" if event_type == "CreateEvent" else "branch_deleted"
-            detail = "Created branch" if event_type == "CreateEvent" else "Deleted branch"
-            sha = None
-        elif event_type == "PullRequestEvent":
-            pull = payload.get("pull_request") or {}
-            head = pull.get("head") or {}
-            if (head.get("repo") or {}).get("full_name", "").lower() != f"{repo.github_owner}/{repo.github_name}".lower():
-                continue
-            base_name = (pull.get("base") or {}).get("ref") or ""
-            if not valid_branch(base_name) or not effective_bits(db, project, user, base_name) & int(Permission.VIEW_REPOSITORY):
-                continue
-            name = head.get("ref") or ""
-            action = "pull_request"
-            detail = f"{payload.get('action', 'updated').capitalize()} pull request #{pull.get('number', '')}: {(pull.get('title') or '')[:180]}"
-            sha = head.get("sha")
-        else:
-            continue
-        if not valid_branch(name) or (branch is not None and name != branch):
-            continue
-        if not effective_bits(db, project, user, name) & int(Permission.VIEW_REPOSITORY):
-            continue
-        login = (event.get("actor") or {}).get("login") or "unknown"
-        if actor and actor.lower() not in login.lower():
-            continue
-        if kind and action != kind:
-            continue
-        visible.append({"id": event.get("id"), "kind": action, "branch": name,
-                        "actor": login, "created_at": event.get("created_at"),
-                        "detail": detail, "sha": sha})
-        if len(visible) >= limit:
-            break
-    return visible
-
-
-@router.get("/repositories/{repo_id}/history")
-def github_history(repo_id: str, branch: str, author: str | None = None,
-                   db: Session = Depends(get_db), user: User = Depends(current_user),
-                   settings: Settings = Depends(get_settings)):
-    repo, project = repository_for(db, repo_id, user)
-    if not valid_branch(branch):
-        raise HTTPException(422, "Invalid branch")
-    require_permission(db, project, user, Permission.VIEW_REPOSITORY, branch, repo_id)
-    if author and (len(author) > 100 or not author.replace("-", "").replace("_", "").isalnum()):
-        raise HTTPException(422, "Invalid author")
-    rows = client_for_repository(db, repo, project, user, settings).history(repo.github_owner, repo.github_name, branch, author)
-    return [{"sha": row.get("sha"), "branch": branch,
-             "author": (row.get("author") or {}).get("login") or ((row.get("commit") or {}).get("author") or {}).get("name") or "unknown",
-             "committer": (row.get("committer") or {}).get("login") or ((row.get("commit") or {}).get("committer") or {}).get("name") or "unknown",
-             "committed_at": ((row.get("commit") or {}).get("committer") or {}).get("date"),
-             "message": (row.get("commit") or {}).get("message") or "",
-             "url": row.get("html_url")} for row in rows]
-
-
-@router.get("/repositories/{repo_id}/contributors")
-def contributors(repo_id: str, branch: str,
-                 db: Session = Depends(get_db), user: User = Depends(current_user),
-                 settings: Settings = Depends(get_settings)):
-    repo, project = repository_for(db, repo_id, user)
-    if not valid_branch(branch):
-        raise HTTPException(422, "Invalid branch")
-    require_permission(db, project, user, Permission.VIEW_REPOSITORY, branch, repo_id)
-    rows = client_for_repository(db, repo, project, user, settings).history(
-        repo.github_owner, repo.github_name, branch)
-    imported = {item.sha: item for item in db.execute(select(CommitRecord).where(
-        CommitRecord.repository_id == repo_id, CommitRecord.branch == branch,
-        CommitRecord.sha.in_([row.get("sha") for row in rows if row.get("sha")]))).scalars()}
-    result = {}
-    for row in rows:
-        person = (row.get("author") or {}).get("login") or \
-            ((row.get("commit") or {}).get("author") or {}).get("name") or "unknown"
-        sha = row.get("sha") or ""
-        message = (row.get("commit") or {}).get("message") or ""
-        entry = result.setdefault(person, {"person": person, "commits": 0,
-            "last_at": None, "recent": []})
-        entry["commits"] += 1
-        date = ((row.get("commit") or {}).get("committer") or {}).get("date")
-        if date and (entry["last_at"] is None or date > entry["last_at"]):
-            entry["last_at"] = date
-        if len(entry["recent"]) < 5:
-            files = json.loads(imported[sha].files_json) if sha in imported else []
-            entry["recent"].append({"sha": sha, "message": message.splitlines()[0][:180],
-                                    "files": [f.get("name", "") for f in files[:5]]})
-    return {"branch": branch, "examined": len(rows),
-            "contributors": sorted(result.values(), key=lambda item: item["commits"], reverse=True)}
 
 
 @router.get("/repositories/{repo_id}/history/{sha}")
@@ -410,6 +239,144 @@ def github_commit_detail(repo_id: str, sha: str, branch: str,
                       for f in detail.get("files", [])[:100]]}
 
 
+def _resolve_commit_github(db: Session, repo: Repository, project: Project, user: User, settings: Settings, sha: str, branch: str):
+    """Fetch commit detail from GitHub, falling back to public workspace token if OAuth fails on a public repo."""
+    candidates = [lambda: client_for_repository(db, repo, project, user, settings)]
+    link = db.get(ReadOnlyRepository, repo.id)
+    if not (link and not link.public):
+        def _public_fallback():
+            pub = GitHubClient(settings.github_token or None)
+            meta = pub.repository(repo.github_owner, repo.github_name)
+            if meta.get("private") is not False:
+                raise HTTPException(502, "Repository requires connected credentials")
+            return pub
+        candidates.append(_public_fallback)
+
+    last_exc: HTTPException | None = None
+    for idx, get_client in enumerate(candidates):
+        try:
+            gh = get_client()
+            if idx == 0:
+                stored_commit = db.execute(select(CommitRecord).where(
+                    CommitRecord.repository_id == repo.id, CommitRecord.branch == branch, CommitRecord.sha == sha.lower(),
+                )).scalar_one_or_none()
+                if stored_commit is None:
+                    comp = gh.compare(repo.github_owner, repo.github_name, sha, branch)
+                    if comp.get("status") not in {"ahead", "identical"}:
+                        raise HTTPException(404, "Commit is not on this branch")
+            return gh, gh.commit(repo.github_owner, repo.github_name, sha)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                raise
+            last_exc = exc
+    raise last_exc or HTTPException(502, "GitHub request failed")
+
+
+@router.get("/repositories/{repo_id}/history/{sha}/file-compare")
+def commit_file_compare(repo_id: str, sha: str, branch: str, path: str | None = None,
+                        db: Session = Depends(get_db), user: User = Depends(current_user),
+                        settings: Settings = Depends(get_settings)):
+    """Return Before (parent commit) vs After (target commit) edited file contents for a commit, with patch fallback."""
+    repo, project = repository_for(db, repo_id, user)
+    if not valid_branch(branch) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        raise HTTPException(422, "Invalid branch or commit SHA")
+    require_permission(db, project, user, Permission.VIEW_REPOSITORY, branch, repo_id)
+    wanted_path = path.strip().strip("/") if path else None
+    if wanted_path is not None and (".." in wanted_path.split("/") or "\\" in wanted_path):
+        raise HTTPException(422, "Invalid file path")
+
+    stored = db.execute(select(CommitRecord).where(
+        CommitRecord.repository_id == repo.id, CommitRecord.branch == branch, CommitRecord.sha == sha.lower(),
+    )).scalar_one_or_none()
+
+    gh = None
+    detail = None
+    fallback_reason: str | None = None
+    try:
+        gh, detail = _resolve_commit_github(db, repo, project, user, settings, sha, branch)
+    except HTTPException as exc:
+        if exc.status_code == 404 or stored is None:
+            raise
+        fallback_reason = exc.detail if isinstance(exc.detail, str) else "GitHub could not be reached"
+
+    if detail is not None:
+        parents = detail.get("parents") or []
+        parent_sha = (parents[0].get("sha") if parents else None) or (stored.parent_sha if stored else None)
+        files = [{"name": f.get("filename"), "previous_name": f.get("previous_filename"),
+                  "status": f.get("status") or "modified", "additions": f.get("additions", 0),
+                  "deletions": f.get("deletions", 0), "patch": (f.get("patch") or "")[:12000]}
+                 for f in detail.get("files", [])[:100]]
+    else:
+        parent_sha = stored.parent_sha if stored else None
+        try:
+            raw_files = json.loads(stored.files_json) if stored else []
+        except ValueError:
+            raw_files = []
+        files = [{"name": f.get("name"), "previous_name": None, "status": f.get("status") or "modified",
+                  "additions": f.get("additions", 0), "deletions": f.get("deletions", 0),
+                  "patch": ""} for f in raw_files[:100] if isinstance(f, dict)]
+
+    target = next((f for f in files if f["name"] == wanted_path), None) if wanted_path else (files[0] if files else None)
+    if wanted_path and target is None and detail is not None:
+        target = {"name": wanted_path, "previous_name": None, "status": "modified", "additions": 0, "deletions": 0, "patch": ""}
+    if target is None or not target.get("name"):
+        return {"sha": sha, "parent_sha": parent_sha, "branch": branch, "path": wanted_path,
+                "status": None, "additions": 0, "deletions": 0,
+                "patch": (stored.diff_summary if stored else "")[:12000],
+                "before_content": None, "after_content": None,
+                "before_note": fallback_reason or "No changed files in this commit.",
+                "after_note": fallback_reason or "No changed files in this commit.",
+                "fallback_reason": fallback_reason, "files": files}
+
+    target_name = target["name"]
+    prev_name = target.get("previous_name") or target_name
+    before_content: str | None = None
+    after_content: str | None = None
+    before_note: str | None = None
+    after_note: str | None = None
+
+    if target["status"] == "added" or not parent_sha:
+        before_content = ""
+        before_note = "File was newly created in this commit." if target["status"] == "added" else "Initial commit has no parent."
+    elif gh is not None:
+        try:
+            before_content = gh.file(repo.github_owner, repo.github_name, parent_sha, prev_name)["content"]
+        except HTTPException as exc:
+            before_note = exc.detail if isinstance(exc.detail, str) else "Before snapshot unavailable."
+    else:
+        before_note = fallback_reason
+
+    if target["status"] == "removed":
+        after_content = ""
+        after_note = "File was deleted in this commit."
+    elif gh is not None:
+        try:
+            after_content = gh.file(repo.github_owner, repo.github_name, sha, target_name)["content"]
+        except HTTPException as exc:
+            snap = db.get(BranchSnapshot, (repo.id, branch))
+            cached = indexed_file(db, repo, branch, target_name) if (snap and snap.head_sha == sha.lower()) else None
+            if cached is not None:
+                after_content = cached["content"]
+            else:
+                after_note = exc.detail if isinstance(exc.detail, str) else "After snapshot unavailable."
+    else:
+        snap = db.get(BranchSnapshot, (repo.id, branch))
+        cached = indexed_file(db, repo, branch, target_name) if (snap and snap.head_sha == sha.lower()) else None
+        if cached is not None:
+            after_content = cached["content"]
+        else:
+            after_note = fallback_reason
+
+    patch = target.get("patch") or (stored.diff_summary if stored else "")
+    return {"sha": sha, "parent_sha": parent_sha, "branch": branch, "path": target_name,
+            "status": target["status"], "additions": target["additions"], "deletions": target["deletions"],
+            "patch": patch[:12000], "before_content": before_content, "after_content": after_content,
+            "before_note": before_note, "after_note": after_note,
+            "fallback_reason": fallback_reason,
+            "files": [{"name": f["name"], "status": f["status"], "additions": f["additions"], "deletions": f["deletions"]}
+                      for f in files]}
+
+
 @router.get("/repositories/{repo_id}/file")
 def file_preview(repo_id: str, branch: str, path: str,
                  db: Session = Depends(get_db), user: User = Depends(current_user),
@@ -427,43 +394,6 @@ def file_preview(repo_id: str, branch: str, path: str,
         if snapshot is None:
             raise
         return snapshot
-
-
-@router.get("/repositories/{repo_id}/tree")
-def repository_tree(repo_id: str, branch: str,
-                    db: Session = Depends(get_db), user: User = Depends(current_user),
-                    settings: Settings = Depends(get_settings)):
-    repo, project = repository_for(db, repo_id, user)
-    if not valid_branch(branch):
-        raise HTTPException(422, "Invalid branch")
-    require_permission(db, project, user, Permission.VIEW_REPOSITORY, branch, repo_id)
-    try:
-        github = client_for_repository(db, repo, project, user, settings)
-        candidates = github.branches(repo.github_owner, repo.github_name)
-        found = next((item for item in candidates if item.get("name") == branch), None)
-        if found is None:
-            raise HTTPException(404, "Branch not found")
-        head_sha = (found.get("commit") or {}).get("sha")
-        detail = github.commit(repo.github_owner, repo.github_name, head_sha)
-        tree_sha = ((detail.get("commit") or {}).get("tree") or {}).get("sha")
-        if not tree_sha:
-            raise HTTPException(502, "GitHub omitted the tree SHA")
-        tree = github.tree(repo.github_owner, repo.github_name, tree_sha)
-    except HTTPException as exc:
-        indexed = indexed_tree(db, repo, branch) if exc.status_code in {502, 503} else []
-        if not indexed:
-            raise
-        snapshot = db.get(BranchSnapshot, (repo_id, branch))
-        return {"branch": branch, "sha": snapshot.head_sha if snapshot else None,
-                "files": [{**item, "indexed": True} for item in indexed[:TREE_LIMIT]],
-                "partial": True, "indexed_snapshot": True}
-    indexed_paths = set(db.execute(select(FileChunk.path).where(
-        FileChunk.repository_id == repo_id, FileChunk.branch == branch).distinct()).scalars().all())
-    files = [{"path": item["path"], "size": item.get("size", 0), "indexed": item["path"] in indexed_paths}
-             for item in tree.get("tree", []) if item.get("type") == "blob"]
-    files.sort(key=lambda item: item["path"])
-    return {"branch": branch, "sha": head_sha, "files": files[:TREE_LIMIT],
-            "partial": bool(tree.get("truncated")) or len(files) > TREE_LIMIT}
 
 
 @router.get("/repositories/{repo_id}/scope-tree")
@@ -485,6 +415,7 @@ def scope_tree(repo_id: str, branch: str,
             "indexed_at": snapshot.indexed_at.isoformat() if snapshot and snapshot.indexed_at else None,
             "profile_ready": state is not None and state.profile == embedding_profile(settings),
             "total_files": len(rows), "total_chunks": sum(row[1] for row in rows),
+            "coverage": coverage_for(db, repo_id, branch),
             "files": [{"path": path, "chunks": count, "lines": lines or 0} for path, count, lines in rows]}
 
 
@@ -503,8 +434,8 @@ def list_commits(repo_id: str, branch: str,
 
 
 @router.post("/repositories/{repo_id}/sync")
-def sync_repository(repo_id: str, branch: str,
-                    limit: int = Query(default=200, ge=1, le=500),
+def sync_repository(repo_id: str, branch: str, request: Request,
+                    limit: int = Query(default=200, ge=1, le=500), background: bool = False,
                     db: Session = Depends(get_db), user: User = Depends(current_user),
                     settings: Settings = Depends(get_settings)):
     repo, project = repository_for(db, repo_id, user)
@@ -512,38 +443,31 @@ def sync_repository(repo_id: str, branch: str,
         raise HTTPException(422, "Invalid branch")
     require_permission(db, project, user, Permission.VIEW_REPOSITORY, branch, repo_id)
     require_permission(db, project, user, Permission.SYNC_REPOSITORY, branch, repo_id)
-    github = client_for_repository(db, repo, project, user, settings)
-    return sync_branch(db, settings, github, repo, project, branch, limit, actor_id=user.id)
+    factory, user_id = request.app.state.session_factory, user.id
+    # The request session closes before a background sync ends, so the sync reads the user again in its own.
+    github_for = lambda sync_db, sync_repo, sync_project: client_for_repository(
+        sync_db, sync_repo, sync_project, sync_db.get(User, user_id), settings)
+    # Plain-language summaries are written after the response, so syncing never waits on a model.
+    summaries = lambda: schedule_upgrade(factory, settings, user_id, repo_id, branch)
+    try:
+        if background:
+            body = start_background(factory, settings, repo_id, branch, actor_id=user_id, limit=limit,
+                                    github_for=github_for, after=summaries)
+            return JSONResponse(body, status_code=202)
+        result = run_sync(factory, settings, repo_id, branch, actor_id=user_id, trigger="manual",
+                          limit=limit, github_for=github_for)
+    except SyncBusy:
+        raise HTTPException(409, "This branch is already syncing. Wait for it to finish.")
+    summaries()
+    return result
 
 
-@router.get("/repositories/{repo_id}/sync-schedule")
-def repository_sync_schedule(repo_id: str, branch: str,
-                             db: Session = Depends(get_db), user: User = Depends(current_user),
-                             settings: Settings = Depends(get_settings)):
+@router.get("/repositories/{repo_id}/sync-status")
+def repository_sync_status(repo_id: str, branch: str,
+                           db: Session = Depends(get_db), user: User = Depends(current_user),
+                           settings: Settings = Depends(get_settings)):
     _, project = repository_for(db, repo_id, user)
     if not valid_branch(branch):
         raise HTTPException(422, "Invalid branch")
     require_permission(db, project, user, Permission.VIEW_REPOSITORY, branch, repo_id)
-    snapshot = db.get(BranchSnapshot, (repo_id, branch))
-    embedding_state = db.get(BranchEmbeddingState, (repo_id, branch))
-    profile = embedding_profile(settings)
-    return {"enabled": settings.weekly_sync_enabled, "day": "Sunday",
-            "local_time": f"{settings.weekly_sync_hour:02d}:00",
-            "time_zone": "Asia/Kolkata",
-            "next_run": next_run(datetime.now(timezone.utc), settings.weekly_sync_hour).isoformat()
-            if settings.weekly_sync_enabled else None,
-            "last_indexed_at": snapshot.indexed_at.isoformat() if snapshot else None,
-            "embedding_mode": "semantic" if settings.embedding_model else "lexical",
-            "embedding_profile": profile,
-            "needs_reindex": snapshot is not None and (embedding_state is None or embedding_state.profile != profile)}
-
-
-@router.get("/repositories/{repo_id}/audit")
-def repository_audit(repo_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    _, project = repository_for(db, repo_id, user)
-    require_permission(db, project, user, Permission.VIEW_AUDIT, repository_id=repo_id)
-    rows = db.execute(select(AuditEvent).where(AuditEvent.repository_id == repo_id)
-                      .order_by(AuditEvent.created_at.desc()).limit(200)).scalars()
-    return [{"id": r.id, "action": r.action, "target": r.target,
-             "allowed": r.allowed, "actor_id": r.actor_id,
-             "created_at": r.created_at.isoformat()} for r in rows]
+    return status_json(db, settings, repo_id, branch)

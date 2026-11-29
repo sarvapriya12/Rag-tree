@@ -9,7 +9,8 @@ class Base(DeclarativeBase):
 
 def make_engine(url: str):
     if url.startswith("sqlite"):
-        options = {"connect_args": {"check_same_thread": False}}
+        # timeout: wait up to 30 s for the single writer instead of failing at once.
+        options = {"connect_args": {"check_same_thread": False, "timeout": 30}}
     elif url.startswith("postgresql"):
         # Keep application tables outside Supabase's default public API schema.
         options = {"connect_args": {"options": "-csearch_path=devhive,extensions,public"}}

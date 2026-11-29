@@ -4,15 +4,14 @@
   "private": true,
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1",
-    "build": "prisma generate && next build",
+    "build": "next build",
     "start": "next start --hostname 127.0.0.1",
-    "db:migrate": "prisma migrate dev --name init",
-    "db:deploy": "prisma migrate deploy",
-    "db:generate": "prisma generate",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "a11y": "node scripts/ui-audit/a11y.mjs",
+    "journey": "node scripts/ui-audit/journey.mjs"
   },
   "dependencies": {
-    "@prisma/client": "^6.16.0",
     "@supabase/supabase-js": "^2.117.3",
     "next": "^15.5.0",
     "prism-react-renderer": "^2.4.1",
@@ -23,10 +22,15 @@
     "server-only": "^0.0.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.0",
+    "@eslint/eslintrc": "^3.3.7",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "prisma": "^6.16.0",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^15.5.27",
+    "eslint-plugin-jsx-a11y": "^6.10.2",
+    "playwright-core": "^1.65.0",
     "typescript": "^5.9.0"
   },
   "overrides": {
